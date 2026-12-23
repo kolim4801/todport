@@ -8,15 +8,21 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 - Shared-screen local co-op for up to four players, controller support, and touch for menus.
 - Optional hash-verified Aklimovich v1.8 difficulty overlay and procedural endgame.
 - Autosave and `--continue` to resume; `--load` takes precedence.
-- One-click Linux installer, with offline all-mods and light variants.
+- Installers for Linux, Windows, and macOS, with offline all-mods and light variants. The game currently has no audio.
 
 ## Download
 
-Download the installer for your Linux architecture from [GitHub Releases](../../releases). The `-all-mods.run` installer works offline and includes Aklimovich 1.8 and the Throne Patch 1.3.2 beta; `-light.run` contains no mods. You must supply your own GOG copy of Throne of Darkness 1.2.18.
+Download a package from [GitHub Releases](../../releases). You must supply your own GOG copy of Throne of Darkness 1.2.18.
+
+- **Linux x86_64 and aarch64:** `todport-VERSION-linux-ARCH-all-mods.run` or `todport-VERSION-linux-ARCH-light.run`.
+- **Windows 64-bit:** `todport-VERSION-win64-all-mods-setup.exe` or the light `todport-VERSION-win64-setup.exe`; portable ZIPs are also available.
+- **macOS Apple Silicon:** `todport-VERSION-macos-arm64-all-mods.dmg` or the light `todport-VERSION-macos-arm64.dmg`.
+
+All-mods packages work offline and include Aklimovich 1.8. They also bundle Throne Patch 1.3.2 beta under `mods/extras`; the engine does not use it. Light packages contain no mods.
 
 ## Install
 
-Run the x86_64 all-mods graphical installer, for example:
+**Linux:** Run the x86_64 all-mods graphical installer, for example:
 
 ```sh
 sh todport-*-linux-x86_64-all-mods.run
@@ -29,6 +35,10 @@ sh todport-*-linux-x86_64-all-mods.run --cli --auto --yes --game DIR
 ```
 
 Replace `DIR` with your game installation directory. The default destination is `~/.local/share/todport`; launch the installed game with `~/.local/share/todport/todport.sh`. F11 toggles fullscreen, Shift+F11 cycles display modes, and F12 saves a screenshot.
+
+**Windows:** Run the NSIS installer. Its wizard automatically detects the GOG folder and lets you choose display mode, difficulty, fullscreen, and co-op. It plays the GOG folder in place and never modifies it. For silent installation, use `/S` with `/GOGDIR=`, `/DISPLAY=`, `/DIFFICULTY=`, `/FULLSCREEN=`, and `/COOP=` as needed. Alternatively, extract a portable ZIP.
+
+**macOS:** Open the DMG and drag the app to Applications. On first launch, right-click the app and choose **Open**: it is ad-hoc signed and not notarized. The setup GUI copies the game files into `~/Library/Application Support/Throne of Darkness`.
 
 ## Watch the Showcase
 

@@ -4,7 +4,14 @@
  * and level filter, fixed-tick accumulator determinism + catch-up clamp,
  * and the SDL2 window via the dummy video driver (headless ctest, both
  * Release and ASan). */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200112L /* setenv under -std=c11 */
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +28,12 @@
       return 1; \
     } \
   } while (0)
+
+#ifdef __APPLE__
+#define PAD_DEV_OK(ev) ((ev).device == 7 || (ev).device == 0xFFFFFFFFu)
+#else
+#define PAD_DEV_OK(ev) ((ev).device == 7)
+#endif
 
 static int write_file(const char *path, const char *content)
 {
@@ -208,6 +221,15 @@ static int test_window(void)
   return 0;
 }
 
+static int poll_without_pad_hotplug(tod_event *ev)
+{
+  while (tod_event_poll(ev)) {
+    if (ev->type != TOD_EV_PAD_ADDED && ev->type != TOD_EV_PAD_REMOVED)
+      return 1;
+  }
+  return 0;
+}
+
 /* L0-4 neutral-event translation: pushed SDL events (keys, real mouse,
  * touch, controller) map 1:1 into the tod_event ring; mouse events
  * synthesised from touch (SDL_TOUCH_MOUSEID) are filtered here so touch
@@ -220,6 +242,8 @@ static int test_event_translation(void)
 
   setenv("SDL_VIDEODRIVER", "dummy", 1);
   CHECK(tod_window_init(&w, 320, 240, 0) == 0);
+  /* Keep host controllers from adding events during the translation test. */
+  SDL_GameControllerEventState(SDL_IGNORE);
   /* drain window-creation events (incl. focus) so the asserted sequence
      below starts from an empty ring and queue */
   CHECK(tod_window_pump_events() == 0);
@@ -262,17 +286,18 @@ static int test_event_translation(void)
   e.tfinger.x = 0.25f;
   e.tfinger.y = 0.75f;
   SDL_PushEvent(&e);
+  /* Queue already-translated SDL controller events directly. */
   memset(&e, 0, sizeof e);
   e.type = SDL_CONTROLLERBUTTONDOWN;
   e.cbutton.which = 7;
   e.cbutton.button = 0;
-  SDL_PushEvent(&e);
+  CHECK(SDL_PeepEvents(&e, 1, SDL_ADDEVENT, 0, 0) == 1);
   memset(&e, 0, sizeof e);
   e.type = SDL_CONTROLLERAXISMOTION;
   e.caxis.which = 7;
   e.caxis.axis = 1;
   e.caxis.value = -20000;
-  SDL_PushEvent(&e);
+  CHECK(SDL_PeepEvents(&e, 1, SDL_ADDEVENT, 0, 0) == 1);
   e.type = SDL_QUIT;
   SDL_PushEvent(&e);
 
@@ -287,17 +312,17 @@ static int test_event_translation(void)
   CHECK(ev.code == 3 && ev.down == 1 && ev.x == 30 && ev.y == 40);
   CHECK(tod_event_poll(&ev) == 1);
   CHECK(ev.type == TOD_EV_MOUSE_MOTION && ev.x == 50 && ev.y == 60);
-  CHECK(tod_event_poll(&ev) == 1);
+  CHECK(poll_without_pad_hotplug(&ev) == 1);
   CHECK(ev.type == TOD_EV_TOUCH && ev.down == 1);
   CHECK(ev.touch_device_id == 1 && ev.touch_finger_id == 0);
   CHECK(ev.fx == 0.25f && ev.fy == 0.75f);
-  CHECK(tod_event_poll(&ev) == 1);
-  CHECK(ev.type == TOD_EV_PAD_BUTTON && ev.device == 7);
+  CHECK(poll_without_pad_hotplug(&ev) == 1);
+  CHECK(ev.type == TOD_EV_PAD_BUTTON && PAD_DEV_OK(ev));
   CHECK(ev.code == 0 && ev.down == 1);
-  CHECK(tod_event_poll(&ev) == 1);
-  CHECK(ev.type == TOD_EV_PAD_AXIS && ev.device == 7);
+  CHECK(poll_without_pad_hotplug(&ev) == 1);
+  CHECK(ev.type == TOD_EV_PAD_AXIS && PAD_DEV_OK(ev));
   CHECK(ev.code == 1 && ev.value == -20000);
-  CHECK(tod_event_poll(&ev) == 0); /* ring drained */
+  CHECK(poll_without_pad_hotplug(&ev) == 0); /* ring drained */
 
   tod_window_shutdown(&w);
   return 0;

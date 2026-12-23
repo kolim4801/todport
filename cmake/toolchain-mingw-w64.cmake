@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)
+set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+
+if(NOT TOD_WIN64_SDL2_PREFIX)
+  set(TOD_WIN64_SDL2_PREFIX "$ENV{TOD_WIN64_SDL2_PREFIX}")
+endif()
+if(NOT TOD_WIN64_SDL2_PREFIX)
+  message(FATAL_ERROR "Set TOD_WIN64_SDL2_PREFIX to the SDL2-devel-mingw x86_64-w64-mingw32 directory")
+endif()
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES TOD_WIN64_SDL2_PREFIX)
+list(REMOVE_DUPLICATES CMAKE_TRY_COMPILE_PLATFORM_VARIABLES)
+
+set(CMAKE_FIND_ROOT_PATH "${TOD_WIN64_SDL2_PREFIX}")
+list(PREPEND CMAKE_PREFIX_PATH "${TOD_WIN64_SDL2_PREFIX}")
+list(REMOVE_DUPLICATES CMAKE_PREFIX_PATH)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# Resolve the POSIX compiler's pthread references from the static archive.
+# Restore dynamic lookup for the remaining libraries, including SDL2.
+set(CMAKE_EXE_LINKER_FLAGS_INIT
+  "-static-libgcc -Wl,-Bstatic,--whole-archive,-lwinpthread,--no-whole-archive,-Bdynamic")

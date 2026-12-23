@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if !defined(__APPLE__)
 #define _XOPEN_SOURCE 700
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 #include "todsetup.h"
 #include "core/sha256.h"
 #include "platform/platform.h"
@@ -62,12 +69,10 @@ int main(void)
   const char *old_env = getenv("TODSETUP_GAMEDIR");
   char *saved_env = old_env ? strdup(old_env) : NULL;
   int had_env = old_env != NULL;
-#ifdef __linux__
   const char *old_home = getenv("HOME");
   char *saved_home = old_home ? strdup(old_home) : NULL;
   int had_home = old_home != NULL;
   if (had_home && !saved_home) { free(saved_env); return 1; }
-#endif
 
   if (had_env && !saved_env) return 1;
   if (!getcwd(original_cwd, sizeof original_cwd)) { free(saved_env); return 1; }
@@ -113,9 +118,7 @@ int main(void)
     options.display = "sharp2x";
     options.scale = 1;
     options.coop = 1;
-#ifdef __linux__
     CHECK(setenv("HOME", root, 1) == 0);
-#endif
     CHECK(chdir(root) == 0);
     CHECK(todsetup_run_install(&options, NULL, NULL, error, sizeof error) == 0);
     CHECK(chdir(original_cwd) == 0);
@@ -203,11 +206,9 @@ cleanup:
   if (had_env) { if (setenv("TODSETUP_GAMEDIR", saved_env, 1) != 0) result = 1; }
   else if (unsetenv("TODSETUP_GAMEDIR") != 0) result = 1;
   free(saved_env);
-#ifdef __linux__
   if (had_home) { if (setenv("HOME", saved_home, 1) != 0) result = 1; }
   else if (unsetenv("HOME") != 0) result = 1;
   free(saved_home);
-#endif
   if (nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0) result = 1;
   return result;
 }

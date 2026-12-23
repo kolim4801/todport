@@ -8,7 +8,14 @@
  * gate runs ctest with the real driver (e.g. SDL_VIDEODRIVER=kmsdrm) so
  * AUTO engages the GLES2 path and the bit-exact memcmp actually validates
  * accelerated rasterization on the VIM1S. */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L /* mkdtemp and setenv under -std=c11 */
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 
 #include <errno.h>
 #include <stdio.h>

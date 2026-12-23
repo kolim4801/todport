@@ -77,7 +77,9 @@ typedef enum {
 void tod_log_set_level(tod_log_level lvl);
 void tod_log_set_sink(FILE *sink); /* NULL restores stderr */
 void tod_log(tod_log_level lvl, const char *fmt, ...)
-#if defined(__GNUC__)
+#if defined(__MINGW_PRINTF_FORMAT)
+    __attribute__((format(__MINGW_PRINTF_FORMAT, 2, 3)))
+#elif defined(__GNUC__)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;

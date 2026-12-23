@@ -90,8 +90,15 @@ add_test(NAME no_cxx
 
 # Clean-room scan (project rule 1) as part of every ctest run, label "clean".
 add_test(NAME check_clean
-  COMMAND /bin/sh ${CMAKE_SOURCE_DIR}/tools/check-clean.sh ${CMAKE_SOURCE_DIR})
-set_tests_properties(check_clean PROPERTIES LABELS "clean")
+  COMMAND /bin/sh -c [=[
+    if [ "$(git -C "$1" rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then
+      echo "check_clean: skipped outside a Git work tree"
+      exit 0
+    fi
+    exec /bin/sh "$1/tools/check-clean.sh" "$1"
+  ]=] check_clean "${CMAKE_SOURCE_DIR}")
+set_tests_properties(check_clean PROPERTIES LABELS "clean"
+  SKIP_REGULAR_EXPRESSION "check_clean: skipped outside a Git work tree")
 
 # perf-check anchor (label "perf", MASTER-PLAN §7): the VIM1S budget table must
 # stay documented; real budget measurements attach to this label from L2 on.

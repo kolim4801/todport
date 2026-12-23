@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200112L /* setenv under -std=c11 */
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 #include "core/core.h"
 #include "core/sha256.h"
 #include "platform/platform.h"

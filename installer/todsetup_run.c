@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 #define TODSETUP_INTERNAL
 #include "todsetup.h"
 
@@ -8,6 +15,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 enum { EXIT_GAME = 3, EXIT_VERIFY = 4, EXIT_IO = 5 };
 
@@ -66,6 +76,26 @@ static int install_error(int code, const char *message, char *err, size_t errcap
   if (err && errcap) snprintf(err, errcap, "%s", message);
   return code;
 }
+
+#ifdef __APPLE__
+static int record_install_location(const char *dest)
+{
+  static const char name[] = "install-location.txt";
+  const char *default_dir = todsetup_default_install_dir();
+  char part[TODSETUP_PATH_CAP];
+
+  int dirfd = todsetup_open_dir(default_dir, true);
+  if (dirfd < 0) return -1;
+  FILE *f = todsetup_open_part(dirfd, name, part);
+  int result = -1;
+  if (f) {
+    result = fprintf(f, "%s\n", dest) < 0 ? -1 : 0;
+    result = todsetup_finish_part(dirfd, name, part, f, 0644, result);
+  }
+  close(dirfd);
+  return result;
+}
+#endif
 
 int todsetup_run_install(const todsetup_options *o, todsetup_progress_fn cb,
                          void *ud, char *err, size_t errcap)
@@ -157,5 +187,9 @@ int todsetup_run_install(const todsetup_options *o, todsetup_progress_fn cb,
     return install_error(EXIT_IO, "could not write settings.ini", err, errcap);
   if (todsetup_write_launchers(o->dest) != 0)
     return install_error(EXIT_IO, "could not write launchers", err, errcap);
+#ifdef __APPLE__
+  if (record_install_location(o->dest) != 0)
+    fprintf(stderr, "warning: could not write install-location.txt\n");
+#endif
   return 0;
 }

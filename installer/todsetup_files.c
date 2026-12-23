@@ -1,5 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#if !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
 #define TODSETUP_INTERNAL
 #include "todsetup.h"
 
@@ -220,6 +227,11 @@ const char *todsetup_default_install_dir(void)
 #ifdef _WIN32
   base = getenv("LOCALAPPDATA");
   if (!base || !*base || todsetup_join(path, sizeof path, base, "Throne of Darkness") != 0)
+    return NULL;
+#elif defined(__APPLE__)
+  base = getenv("HOME");
+  if (!base || !*base ||
+      todsetup_join(path, sizeof path, base, "Library/Application Support/Throne of Darkness") != 0)
     return NULL;
 #else
   base = getenv("HOME");
