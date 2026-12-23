@@ -1,0 +1,1617 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* todport engine entry point — L0-2 platform slice: SDL2 window + fixed-tick
+ * loop (provisional 30 Hz, final rate via RE / OPEN-018), logging and the
+ * settings INI reader; L0-3 adds the render presenter (GLES2 with software
+ * AUTO-fallback) fed by the SDL-free scene list. `--ticks N` is the headless
+ * smoke hook the L0-7 board gate reuses; L0-5 adds the determinism gate
+ * `--replay N --seed S`: N ticks of the deterministic sim under the
+ * seed-derived input script, printing the FNV-1a/64 state digest. */
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#define getcwd _getcwd
+#else
+#include <unistd.h>
+#endif
+
+#include "core/core.h"
+#include "input/input.h"
+#include "platform/platform.h"
+#include "render/render.h"
+#include "render/world_view.h"
+#include "sim/endgame.h"
+#include "sim/game.h"
+#include "sim/mod_overlay.h"
+#include "sim/sim.h"
+#include "vfs/vfs.h"
+
+/* Engine defaults when settings.ini is absent: lowest native 2001 resolution (800x600). */
+#define TOD_DEFAULT_WIDTH 800
+#define TOD_DEFAULT_HEIGHT 600
+#define TOD_START_LEVEL "Citadel1_Shrine"
+#define TOD_QUICKSAVE "todport_quicksave.todsav"
+#define TOD_AUTOSAVE "todport_autosave.todsav"
+
+typedef struct {
+  int width, height, fullscreen, coop_players;
+  tod_display_mode display;
+  int scale;
+  bool vsync;
+  tod_difficulty difficulty;
+  const char *patch3, *mod_dir, *start_level, *profile_dir;
+  bool endgame, hardcore;
+  unsigned long long endgame_seed;
+  uint32_t start_depth;
+} launch_opts;
+
+static void usage(const char *argv0)
+{
+  printf("todport %s — Throne of Darkness clean-room port\n\n"
+         "usage: %s [--settings PATH] [--ticks N] [--replay N] [--seed S]\n"
+         "          [--log-level debug|info|warn|error]\n"
+         "  --settings PATH  load an alternative settings INI (default: settings.ini)\n"
+         "  --ticks N        headless: run exactly N fixed ticks without a window, exit\n"
+         "  --replay N       headless determinism gate: N sim ticks under the seed-\n"
+         "                   derived input script, print the FNV-1a/64 state digest\n"
+         "  --seed S         replay and play seed, 0..2^64-1 (default 1)\n"
+         "  --log-level L    minimum log level (default: info)\n"
+         "  --version        print version and exit\n"
+         "  --gamedir PATH   play from this installation (default: settings game.dir)\n"
+         "  --patch3 PATH    mount a Patch3.lot overlay last\n"
+         "  --coop N         local player count, clamped to 1..4 (default 1)\n"
+         "  --difficulty D   base|easy|medium|hard (default base)\n"
+         "  --mod-dir PATH   extracted Aklimovich v1.8 tier directory root\n"
+         "  --endgame        enable procedural endgame\n"
+         "  --endgame-seed N world seed (default: --seed)\n"
+         "  --depth N        starting endgame depth (default 1)\n"
+         "  --hardcore       enable endgame permadeath\n"
+         "  --profile-dir PATH  persist the softcore or hardcore endgame profile\n"
+         "  --width N        override canvas width (320..4096, default 800)\n"
+         "  --height N       override canvas height (240..4096, default 600)\n"
+         "  --display MODE   playable display: sharp|linear|sharp2x|crt (default sharp2x)\n"
+         "  --scale N        playable window scale, clamped to 1..8 (default 1)\n"
+         "  --no-vsync       disable vsync for accelerated rendering\n"
+         "  --fullscreen     start in fullscreen mode\n"
+         "  --windowed       start in windowed mode\n"
+         "  --level NAME     starting level (default: " TOD_START_LEVEL ")\n"
+         "  --save PATH      quick-save target (default: " TOD_QUICKSAVE ")\n"
+         "  --load PATH      load a save at playable startup\n"
+         "  --continue       resume " TOD_AUTOSAVE " beside the quicksave if present\n"
+         "                   (an explicit --load takes precedence)\n"
+         "  --smoke-play N   verify playable content with up to N combat ticks\n",
+         tod_version(), argv0);
+}
+
+static void apply_settings(const tod_settings *s, launch_opts *opts, uint32_t *tick_hz)
+{
+  long v;
+  tod_display_mode display;
+
+  v = tod_settings_get_long(s, "video.width", TOD_DEFAULT_WIDTH);
+  v = v < 320 ? 320 : (v > 4096 ? 4096 : v); /* clamp as long, then cast */
+  opts->width = (int)v;
+  v = tod_settings_get_long(s, "video.height", TOD_DEFAULT_HEIGHT);
+  v = v < 240 ? 240 : (v > 4096 ? 4096 : v);
+  opts->height = (int)v;
+  v = tod_settings_get_long(s, "video.fullscreen", 0);
+  opts->fullscreen = (v != 0);
+  if (tod_display_mode_parse(tod_settings_get(s, "video.display", NULL), &display))
+    opts->display = display;
+  v = tod_settings_get_long(s, "video.scale", opts->scale);
+  opts->scale = v < 1 ? 1 : (v > 8 ? 8 : (int)v);
+  opts->vsync = tod_settings_get_long(s, "video.vsync", 1) != 0;
+  /* tick rate stays the provisional 30 Hz unless configured; the final
+   * original rate is an RE question (P-01, OPEN-018) */
+  v = tod_settings_get_long(s, "tick.hz", (long)TOD_TICK_HZ_PROVISIONAL);
+  v = v < 1 ? 1 : (v > 1000 ? 1000 : v);
+  *tick_hz = (uint32_t)v;
+}
+
+static bool settings_path_drive(const char *path)
+{
+#ifdef _WIN32
+  return ((path[0] >= 'A' && path[0] <= 'Z') ||
+          (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':';
+#else
+  (void)path;
+  return false;
+#endif
+}
+
+static bool settings_path_separator(char c)
+{
+#ifdef _WIN32
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+
+static const char *settings_path_value(const tod_settings *s, const char *settings_path,
+                                       const char *key, char *out, size_t cap)
+{
+  const char *path = tod_settings_get(s, key, NULL);
+  if (!path || !*path)
+    return NULL;
+  if (settings_path_separator(path[0]) || settings_path_drive(path))
+    return path;
+
+  size_t prefix = 0;
+  bool drive = settings_path_drive(settings_path);
+  if (!settings_path_separator(settings_path[0]) && !drive) {
+    if (!getcwd(out, cap)) {
+      tod_log(TOD_LOG_WARN, "settings: cannot resolve %s: %s", key, strerror(errno));
+      return NULL;
+    }
+    prefix = strlen(out);
+    if (!settings_path_separator(out[prefix - 1])) {
+      if (prefix == cap - 1) {
+        tod_log(TOD_LOG_WARN, "settings: resolved %s path is too long", key);
+        return NULL;
+      }
+      out[prefix++] = '/';
+    }
+  }
+  const char *slash = strrchr(settings_path, '/');
+#ifdef _WIN32
+  const char *backslash = strrchr(settings_path, '\\');
+  if (!slash || (backslash && backslash > slash))
+    slash = backslash;
+#endif
+  size_t dir_len = slash ? (size_t)(slash - settings_path) + 1 : (drive ? 2 : 0);
+  size_t path_len = strlen(path) + 1;
+  if (dir_len > cap - prefix || path_len > cap - prefix - dir_len) {
+    tod_log(TOD_LOG_WARN, "settings: resolved %s path is too long", key);
+    return NULL;
+  }
+  memcpy(out + prefix, settings_path, dir_len);
+  memcpy(out + prefix + dir_len, path, path_len);
+  return out;
+}
+
+static const char *apply_game_settings(const tod_settings *s, const char *settings_path,
+                                       launch_opts *opts)
+{
+  static char game_dir[4096], mod_dir[4096], patch3[4096], profile_dir[4096];
+  const char *difficulty = tod_settings_get(s, "game.difficulty", NULL);
+  if (difficulty && !tod_difficulty_parse(difficulty, &opts->difficulty))
+    tod_log(TOD_LOG_WARN, "settings: invalid game.difficulty '%s'; using base", difficulty);
+
+  long coop = tod_settings_get_long(s, "game.coop", 1);
+  opts->coop_players = coop < 1 ? 1 : (coop > 4 ? 4 : (int)coop);
+  opts->endgame = tod_settings_get_long(s, "game.endgame", 0) == 1;
+  opts->hardcore = tod_settings_get_long(s, "game.hardcore", 0) == 1;
+  opts->mod_dir = settings_path_value(s, settings_path, "game.mod_dir", mod_dir, sizeof mod_dir);
+  opts->patch3 = settings_path_value(s, settings_path, "game.patch3", patch3, sizeof patch3);
+  opts->profile_dir = settings_path_value(s, settings_path, "game.profile_dir",
+                                         profile_dir, sizeof profile_dir);
+  opts->start_level = tod_settings_get(s, "game.start_level", NULL);
+  return settings_path_value(s, settings_path, "game.dir", game_dir, sizeof game_dir);
+}
+
+static tod_rdrv parse_driver(const char *s)
+{
+  if (strcmp(s, "gles2") == 0)
+    return TOD_RDRV_GLES2;
+  if (strcmp(s, "software") == 0)
+    return TOD_RDRV_SW;
+  return TOD_RDRV_AUTO; /* GLES2 first, software fallback (L0-3) */
+}
+
+static tod_log_level parse_level(const char *s)
+{
+  if (strcmp(s, "debug") == 0) return TOD_LOG_DEBUG;
+  if (strcmp(s, "info") == 0)  return TOD_LOG_INFO;
+  if (strcmp(s, "warn") == 0)  return TOD_LOG_WARN;
+  if (strcmp(s, "error") == 0) return TOD_LOG_ERROR;
+  return TOD_LOG_INFO;
+}
+
+static int mount_gamedir(tod_vfs *vfs, const char *gamedir, const launch_opts *opts)
+{
+  static const char *const dirs[] = {"", "/LotFiles", "/app/LotFiles"};
+  static const char *const lots[] = {"LoadSequence", "Config", "Base", "Characters",
+                                    "Samurai", "Stream", "Quests", "World", "Patch2"};
+  char path[4096];
+  char verified_patch3[4096];
+  const char *patch3 = opts->patch3;
+  const char *expected_sha256 = NULL;
+  if (!gamedir || !*gamedir || strlen(gamedir) >= sizeof path - 32)
+    return -1;
+  if (opts->difficulty != TOD_DIFF_BASE) {
+    expected_sha256 = tod_difficulty_expected_sha256(opts->difficulty);
+    if (!expected_sha256)
+      return -1;
+    if (!patch3 || !*patch3) {
+      if (!opts->mod_dir || !*opts->mod_dir ||
+          tod_mod_overlay_resolve_and_verify(opts->mod_dir, opts->difficulty,
+                                            verified_patch3, sizeof verified_patch3, NULL)) {
+        tod_log(TOD_LOG_ERROR, "could not verify Aklimovich %s overlay from --mod-dir",
+                tod_difficulty_name(opts->difficulty));
+        return -1;
+      }
+      patch3 = verified_patch3;
+    }
+  }
+  for (size_t d = 0; d < sizeof dirs / sizeof dirs[0]; ++d) {
+    tod_vfs *probe = NULL;
+    snprintf(path, sizeof path, "%s%s/World.lot", gamedir, dirs[d]);
+    if (tod_vfs_init(&probe) != TOD_VFS_OK)
+      return -1;
+    tod_vfs_status status = tod_vfs_mount_lot(probe, path, NULL);
+    tod_vfs_shutdown(probe);
+    if (status != TOD_VFS_OK)
+      continue;
+    for (size_t i = 0; i < sizeof lots / sizeof lots[0]; ++i) {
+      snprintf(path, sizeof path, "%s%s/%s.lot", gamedir, dirs[d], lots[i]);
+      {
+        FILE *probe_fp = NULL;
+        bool exists = tod_platform_open_regular_ro(path, &probe_fp, NULL) == TOD_PLATFORM_OPEN_OK;
+        if (probe_fp)
+          fclose(probe_fp);
+        if (i != 1 && i != 7 && !exists)
+          continue;
+      }
+      status = tod_vfs_mount_lot(vfs, path, NULL);
+      if (status != TOD_VFS_OK) {
+        tod_log(TOD_LOG_ERROR, "%s: %s", path, tod_vfs_status_str(status));
+        return -1;
+      }
+    }
+    if (patch3 && *patch3) {
+      status = tod_vfs_mount_lot(vfs, patch3, expected_sha256);
+      if (status != TOD_VFS_OK) {
+        tod_log(TOD_LOG_ERROR, "%s: %s", patch3, tod_vfs_status_str(status));
+        return -1;
+      }
+    }
+    return 0;
+  }
+  return -1;
+}
+
+typedef struct {
+  tod_vfs *vfs;
+  tod_game *g;
+  tod_world_view *wv;
+  tod_window win;
+  tod_presenter pres;
+  tod_canvas canvas;
+  tod_endgame_profile profile;
+  tod_platform_lock *profile_lock;
+  const char *profile_dir;
+  bool has_profile;
+  bool fresh_clan_unsaved;
+  uint32_t committed_codex;
+} play_session;
+
+static int read_optional_file(const char *path, size_t max_bytes, bool *out_exists,
+                              uint8_t **out_buf, size_t *out_len)
+{
+  FILE *fp;
+  uint64_t size;
+  tod_platform_open_status status = tod_platform_open_regular_ro(path, &fp, &size);
+  if (status != TOD_PLATFORM_OPEN_OK) {
+    if (status == TOD_PLATFORM_OPEN_IO && errno == ENOENT) {
+      *out_exists = false;
+      *out_buf = NULL;
+      *out_len = 0;
+      return 0;
+    }
+    return -1;
+  }
+  if (size > max_bytes) {
+    fclose(fp);
+    return -1;
+  }
+
+  size_t len = (size_t)size;
+  uint8_t *buf = malloc(len ? len : 1);
+  bool read_ok = buf && fread(buf, 1, len, fp) == len && fgetc(fp) == EOF && !ferror(fp);
+  if (fclose(fp) != 0 || !read_ok) {
+    free(buf);
+    return -1;
+  }
+  *out_exists = true;
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
+}
+
+static char *trim_setting(char *s)
+{
+  const char whitespace[] = " \t\r\n";
+  s += strspn(s, whitespace);
+  char *end = s + strlen(s);
+  while (end > s && strchr(whitespace, end[-1]))
+    *--end = '\0';
+  return s;
+}
+
+static void persist_video_setting(const char *path, const char *key, const char *value)
+{
+  uint8_t *buf = NULL;
+  char *updated = NULL;
+  char entry[64];
+  bool exists;
+  size_t len;
+  if (read_optional_file(path, SIZE_MAX - sizeof entry, &exists, &buf, &len) != 0)
+    goto failed;
+  const char *text = exists ? (const char *)buf : "";
+  const char *first_newline = memchr(text, '\n', len);
+  const char *newline = first_newline && first_newline > text && first_newline[-1] == '\r'
+                        ? "\r\n" : "\n";
+  size_t start = 0, end = 0, video_end = len;
+  bool found_video = false, in_video = false, replace = false;
+  for (size_t pos = 0; pos < len;) {
+    const char *lf = memchr(text + pos, '\n', len - pos);
+    size_t next = lf ? (size_t)(lf - text) + 1 : len;
+    size_t count = next - pos;
+    char line[512]; /* Match tod_settings_load's physical line limit. */
+    if (count < sizeof line && (lf || count + 1 < sizeof line)) {
+      memcpy(line, text + pos, count);
+      line[count] = '\0';
+      char *s = trim_setting(line);
+      if (*s == '[') {
+        char *close = strchr(s, ']');
+        if (close && (size_t)(close - s - 1) < TOD_SETTINGS_KEY_MAX) {
+          if (in_video)
+            video_end = pos;
+          *close = '\0';
+          in_video = strcmp(trim_setting(s + 1), "video") == 0;
+          found_video |= in_video;
+        }
+      } else if (in_video && *s && *s != ';' && *s != '#') {
+        char *eq = strchr(s, '=');
+        if (eq) {
+          *eq = '\0';
+          if (strcmp(trim_setting(s), key) == 0) {
+            replace = true; /* The last assignment wins. */
+            start = pos;
+            end = lf ? next - 1 : next;
+            if (end > start && text[end - 1] == '\r')
+              --end;
+          }
+        }
+      }
+    }
+    pos = next;
+  }
+  if (!replace)
+    start = end = in_video ? len : video_end;
+  int count = snprintf(entry, sizeof entry, "%s%s%s%s=%s%s",
+                       !replace && start && text[start - 1] != '\n' ? newline : "",
+                       found_video ? "" : "[video]", found_video ? "" : newline,
+                       key, value, replace ? "" : newline);
+  if (count < 0 || (size_t)count >= sizeof entry)
+    goto failed;
+  size_t entry_len = (size_t)count;
+  size_t updated_len = len - (end - start) + entry_len;
+  updated = malloc(updated_len);
+  if (!updated)
+    goto failed;
+  memcpy(updated, text, start);
+  memcpy(updated + start, entry, entry_len);
+  memcpy(updated + start + entry_len, text + end, len - end);
+  if (tod_platform_write_atomic(path, updated, updated_len) == 0)
+    goto done;
+
+failed:
+  tod_log(TOD_LOG_DEBUG, "settings: could not persist video.%s in %s", key, path);
+done:
+  free(updated);
+  free(buf);
+}
+
+static int commit_profile(play_session *p)
+{
+  if (tod_endgame_profile_commit(p->profile_dir, p->profile.hardcore, &p->profile)) {
+    tod_log(TOD_LOG_ERROR, "could not commit endgame profile in %s", p->profile_dir);
+    return -1;
+  }
+  p->committed_codex = p->profile.codex_discovered;
+  return 0;
+}
+
+static int recover_pending_clan(play_session *p)
+{
+  tod_endgame_clan_tx *tx = &p->profile.pending_clan;
+  if (!tx->active)
+    return 0;
+
+  bool exists;
+  uint8_t *buf;
+  size_t len;
+  if (read_optional_file(tx->save_path, TOD_GAME_SAVE_MAX_BYTES, &exists, &buf, &len) != 0) {
+    tod_log(TOD_LOG_ERROR, "Could not read save while recovering pending clan: %s", tx->save_path);
+    return -1;
+  }
+  if (exists) {
+    bool is_eg;
+    uint64_t pid, cid, cnonce;
+    int peek = tod_game_save_peek_identity(buf, len, &is_eg, &pid, &cid, &cnonce);
+    free(buf);
+    if (peek != 0) {
+      tod_log(TOD_LOG_ERROR, "Corrupt save file while recovering pending clan");
+      return -1;
+    }
+    if (is_eg && pid == p->profile.profile_id && cid == tx->clan_id && cnonce == tx->clan_nonce) {
+      *tx = (tod_endgame_clan_tx){0};
+      return commit_profile(p);
+    }
+  }
+
+  tod_endgame_profile_release_clan_id(&p->profile, tx->clan_id);
+  p->profile.codex_discovered = tx->prev_codex;
+  *tx = (tod_endgame_clan_tx){0};
+  return commit_profile(p);
+}
+
+static int play_init(play_session *p, const char *gamedir, const launch_opts *opts,
+                     unsigned long long seed, tod_rdrv driver, bool resuming_save)
+{
+  int w = opts->width, h = opts->height;
+  const char *level = opts->start_level ? opts->start_level : TOD_START_LEVEL;
+  if (tod_vfs_init(&p->vfs) != TOD_VFS_OK || mount_gamedir(p->vfs, gamedir, opts))
+    return -1;
+  p->g = calloc(1, sizeof *p->g);
+  if (!p->g || tod_game_init_vfs(p->g, p->vfs, level, seed, w, h))
+    return -1;
+  if (opts->endgame) {
+    if (opts->hardcore && (!opts->profile_dir || !*opts->profile_dir)) {
+      tod_log(TOD_LOG_ERROR, "hardcore requires --profile-dir or game.profile_dir for the Fallen Ledger");
+      return -1;
+    }
+    uint64_t clan_id = 1;
+    if (opts->profile_dir && *opts->profile_dir) {
+      if (tod_endgame_profile_open_and_load(opts->profile_dir, opts->hardcore,
+                                            &p->profile, &p->profile_lock)) {
+        tod_log(TOD_LOG_ERROR, "could not initialize endgame profile in %s", opts->profile_dir);
+        return -1;
+      }
+      p->profile_dir = opts->profile_dir;
+      if (recover_pending_clan(p) != 0)
+        return -1;
+      p->has_profile = true;
+      p->committed_codex = p->profile.codex_discovered;
+      if (resuming_save) {
+        clan_id = 0;
+        p->fresh_clan_unsaved = false;
+      } else {
+        if (tod_endgame_profile_alloc_clan_id(&p->profile, &clan_id)) return -1;
+        p->fresh_clan_unsaved = true;
+      }
+    }
+    tod_game_enable_endgame(p->g, opts->difficulty, opts->hardcore, opts->endgame_seed,
+                            opts->start_depth, p->has_profile ? &p->profile : NULL, clan_id);
+  }
+  if (opts->coop_players > 1)
+    tod_game_set_coop_players(p->g, (uint8_t)opts->coop_players);
+  if (tod_window_init(&p->win, w * opts->scale, h * opts->scale, opts->fullscreen) ||
+      tod_presenter_init(&p->pres, &p->win, driver))
+    return -1;
+  tod_presenter_set_canvas(&p->pres, w, h);
+  tod_presenter_set_display(&p->pres, opts->display);
+  tod_game_set_canvas_size(p->g, w, h);
+  if (tod_canvas_init(&p->canvas, w, h))
+    return -1;
+  p->wv = calloc(1, sizeof *p->wv);
+  return p->wv ? tod_world_view_init(p->wv, p->vfs) : -1;
+}
+
+static int play_shutdown(play_session *p)
+{
+  int rc = 0;
+  if (p->has_profile && p->profile_dir && *p->profile_dir) {
+    if (p->fresh_clan_unsaved && (!p->g || !p->g->hardcore_dead)) {
+      tod_endgame_profile_release_clan_id(&p->profile, p->g ? p->g->clan_id : 0);
+      p->fresh_clan_unsaved = false;
+    }
+    if (p->profile.codex_discovered != p->committed_codex && commit_profile(p) != 0)
+      rc = -1;
+  }
+  if (p->profile_lock)
+    tod_platform_lock_release(p->profile_lock);
+  tod_world_view_shutdown(p->wv);
+  free(p->wv);
+  tod_canvas_free(&p->canvas);
+  tod_presenter_shutdown(&p->pres);
+  if (p->win.window)
+    tod_window_shutdown(&p->win);
+  tod_game_shutdown(p->g);
+  free(p->g);
+  tod_vfs_shutdown(p->vfs);
+  tod_endgame_profile_shutdown(&p->profile);
+  memset(p, 0, sizeof *p);
+  return rc;
+}
+
+static int save_game(tod_game *g, const char *path, bool load)
+{
+  uint8_t *buf = NULL;
+  size_t len;
+  int rc = load ? tod_platform_read_file(path, TOD_GAME_SAVE_MAX_BYTES, &buf, &len)
+                : tod_game_save_encode(g, &buf, &len);
+  if (!rc)
+    rc = load ? tod_game_save_decode(g, buf, len) : tod_platform_write_atomic(path, buf, len);
+  free(buf);
+  if (rc)
+    tod_log(TOD_LOG_ERROR, "%s failed: %s", load ? "load" : "save", path);
+  return rc;
+}
+
+static int save_checkpoint(play_session *p, const char *quick, bool *quick_saved)
+{
+  if (!p->has_profile || !p->fresh_clan_unsaved) {
+    if (p->has_profile && p->profile_dir &&
+        p->profile.codex_discovered != p->committed_codex && commit_profile(p) != 0) {
+      tod_game_push_msg(p->g, "Save failed: profile error");
+      return -1;
+    }
+    if (save_game(p->g, quick, false) != 0) {
+      tod_game_push_msg(p->g, "Save failed");
+      return -1;
+    }
+    *quick_saved = true;
+    return 0;
+  }
+
+  if (!quick || !*quick || strlen(quick) >= TOD_ENDGAME_SAVE_PATH_CAP) {
+    tod_game_push_msg(p->g, "Save path too long");
+    return -1;
+  }
+  bool exists = false;
+  uint8_t *old_buf = NULL;
+  size_t old_len = 0;
+  if (read_optional_file(quick, TOD_GAME_SAVE_MAX_BYTES, &exists, &old_buf, &old_len) != 0) {
+    free(old_buf);
+    tod_game_push_msg(p->g, "Save failed: existing save unreadable");
+    return -1;
+  }
+  free(old_buf);
+
+  tod_endgame_clan_tx *tx = &p->profile.pending_clan;
+  *tx = (tod_endgame_clan_tx){
+    .active = true,
+    .clan_id = p->g->clan_id,
+    .clan_nonce = p->g->clan_nonce,
+    .prev_codex = p->committed_codex,
+  };
+  snprintf(tx->save_path, sizeof tx->save_path, "%s", quick);
+  if (commit_profile(p) != 0) {
+    *tx = (tod_endgame_clan_tx){0};
+    tod_game_push_msg(p->g, "Save failed: profile error");
+    return -1;
+  }
+  if (save_game(p->g, quick, false) != 0) {
+    *tx = (tod_endgame_clan_tx){0};
+    tod_endgame_profile_release_clan_id(&p->profile, p->g->clan_id);
+    if (commit_profile(p) != 0)
+      return -2;
+    if (tod_endgame_profile_restore_clan(&p->profile, p->g->clan_id, p->g->clan_nonce) != 0) {
+      tod_log(TOD_LOG_ERROR, "Fatal: could not restore clan reservation after save failure");
+      return -2;
+    }
+    tod_game_push_msg(p->g, "Save failed");
+    return -1;
+  }
+  *tx = (tod_endgame_clan_tx){0};
+  if (commit_profile(p) != 0) {
+    tod_log(TOD_LOG_ERROR, "Fatal: could not finalize pending clan checkpoint");
+    return -2;
+  }
+
+  p->fresh_clan_unsaved = false;
+  *quick_saved = true;
+  return 0;
+}
+
+static int persist_vault_transfer(play_session *p, const char *quick,
+                                  const tod_game_item prev_inv[TOD_GAME_INV_MAX],
+                                  uint64_t prev_vseq)
+{
+  if (commit_profile(p) != 0) {
+    (void)tod_endgame_profile_abort_vault_tx(&p->profile);
+    memcpy(p->g->inv, prev_inv, sizeof prev_inv[0] * TOD_GAME_INV_MAX);
+    p->g->vault_seq = prev_vseq;
+    tod_game_push_msg(p->g, "Vault transfer failed: profile error");
+    return -1;
+  }
+
+  if (save_game(p->g, quick, false) != 0) {
+    (void)tod_endgame_profile_abort_vault_tx(&p->profile);
+    memcpy(p->g->inv, prev_inv, sizeof prev_inv[0] * TOD_GAME_INV_MAX);
+    p->g->vault_seq = prev_vseq;
+    if (commit_profile(p) != 0)
+      return -2;
+    tod_game_push_msg(p->g, "Vault transfer failed: save error");
+    return -1;
+  }
+  tod_endgame_profile_finish_vault_tx(&p->profile);
+  if (commit_profile(p) != 0)
+    return -2;
+  return 0;
+}
+
+static int save_game_reserved(tod_game *g, tod_platform_reserved_file *rf, bool load)
+{
+  uint8_t *buf = NULL;
+  size_t len;
+  int rc = load ? tod_platform_reserved_read(rf, TOD_GAME_SAVE_MAX_BYTES, &buf, &len)
+                : tod_game_save_encode(g, &buf, &len);
+  if (!rc)
+    rc = load ? tod_game_save_decode(g, buf, len) : tod_platform_reserved_write(rf, buf, len);
+  free(buf);
+  if (rc)
+    tod_log(TOD_LOG_ERROR, "%s failed: %s", load ? "load" : "save", tod_platform_reserved_path(rf));
+  return rc;
+}
+
+static const tod_game_cmd idle = {.select_hero = -1, .equip_inv_idx = -1, .teleport_gate_idx = -1};
+
+static int8_t gate_index(const tod_game *g, const char *level)
+{
+  for (size_t i = 0; i < g->gate_count; ++i)
+    if (!strcmp(g->gates[i].level_name, level))
+      return (int8_t)i;
+  return -1;
+}
+
+static size_t smoke_pixels(play_session *p)
+{
+  tod_canvas *c = &p->canvas;
+  tod_world_view_render(p->wv, c, p->g);
+  if (tod_presenter_draw_rgba(&p->pres, c->rgba, c->w, c->h, c->stride) ||
+      tod_presenter_readback(&p->pres, c->rgba, c->stride))
+    return 0;
+  size_t count = 0;
+  for (int y = 0; y < c->h; ++y)
+    for (int x = 0; x < c->w; ++x) {
+      const uint8_t *pixel = c->rgba + (size_t)y * c->stride + (size_t)x * 4;
+      count += pixel[0] != 14 || pixel[1] != 16 || pixel[2] != 22;
+    }
+  return count;
+}
+
+static int32_t px(int64_t fixed)
+{
+  return (int32_t)(fixed / 65536 - (fixed % 65536 < 0));
+}
+
+static int run_smoke_play(const char *gamedir, const launch_opts *opts, unsigned long long seed,
+                          tod_rdrv rdrv, long n_ticks)
+{
+  play_session p = {0};
+  tod_game *g2 = NULL;
+  int rc = 1;
+  size_t pixels = 0;
+  unsigned long long digest = 0;
+  char save_display[512];
+  tod_platform_reserved_file *rf =
+      tod_platform_reserve_temp((const char *[]){getenv("TMPDIR"), "."},
+                                  2, "tod_smoke");
+  if (!rf) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: could not reserve a temporary save");
+    goto done;
+  }
+  const char *rf_path = tod_platform_reserved_path(rf);
+  snprintf(save_display, sizeof save_display, "%s", rf_path);
+  if (play_init(&p, gamedir, opts, seed, rdrv, false)) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: initialization failed before frame0");
+    goto done;
+  }
+  pixels = smoke_pixels(&p);
+  if (pixels < 50000) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: frame0 pixels=%zu, expected at least 50000", pixels);
+    goto done;
+  }
+  tod_game *g = p.g;
+  int64_t x0 = g->party[0].x;
+  tod_game_cmd cmd = idle;
+  for (int i = 0; i < 20; ++i) {
+    cmd.select_hero = (int8_t)(i / 5);
+    cmd.move_dx = 1;
+    tod_game_tick(g, &cmd);
+  }
+  if (g->party[0].x == x0) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: hero move failed, hero 0 x did not change");
+    goto done;
+  }
+  cmd = idle;
+  cmd.teleport_gate_idx = gate_index(g, "Citadel1_Outside");
+  if (cmd.teleport_gate_idx < 0) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: Citadel1_Outside transition gate missing");
+    goto done;
+  }
+  tod_game_tick(g, &cmd);
+  pixels = smoke_pixels(&p);
+  if (!g->transitions || pixels < 50000) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: Citadel1_Outside transition failed, transitions=%u pixels=%zu",
+            g->transitions, pixels);
+    goto done;
+  }
+  bool cave_attempted = false;
+  const long cave_tick = n_ticks / 2;
+  for (long i = 0; i < n_ticks; ++i) {
+    cmd = idle;
+    cmd.select_hero = i >= n_ticks / 3 ? 2 : 0;
+    const tod_game_hero *hero = &g->party[(int)cmd.select_hero];
+    if (!hero->alive)
+      hero = &g->party[g->active_hero];
+    bool found_hostile = false;
+    uint64_t best = 0;
+    int32_t target_x = 0, target_y = 0;
+    for (size_t j = 0; j < g->actor_count; ++j) {
+      const tod_game_actor *a = &g->actors[j];
+      if (!a->active || !a->alive || !a->hostile)
+        continue;
+      uint64_t dx = (int64_t)px(a->x) - px(hero->x);
+      uint64_t dy = (int64_t)px(a->y) - px(hero->y);
+      uint64_t dx_sq = dx * dx, dy_sq = dy * dy;
+      uint64_t distance = dx_sq > UINT64_MAX - dy_sq ? UINT64_MAX : dx_sq + dy_sq;
+      if (!found_hostile || distance < best) {
+        best = distance;
+        found_hostile = true;
+        target_x = px(a->x);
+        target_y = px(a->y);
+      }
+    }
+    if (!cave_attempted && ((!g->kills && i == cave_tick) || !found_hostile)) {
+      cmd.teleport_gate_idx = gate_index(g, "CaveMud1");
+      if (cmd.teleport_gate_idx < 0) {
+        tod_log(TOD_LOG_ERROR, "smoke-play: CaveMud1 combat fallback gate missing");
+        goto done;
+      }
+      cave_attempted = true;
+    }
+    if (cmd.teleport_gate_idx < 0) {
+      cmd.click_world = found_hostile && (hero->target_actor < 0 || i % 16 == 0);
+      cmd.click_world_x = target_x;
+      cmd.click_world_y = target_y;
+      /* Out-of-range melee swings interrupt pursuit. */
+      cmd.attack_pressed = cmd.click_world && (hero->is_ranged ||
+                           best <= (uint64_t)hero->range_px * hero->range_px);
+    }
+    cmd.pickup_pressed = true;
+    tod_game_tick(g, &cmd);
+  }
+  if (!g->kills) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: combat kills=0 after %ld ticks", n_ticks);
+    goto done;
+  }
+  cmd = idle;
+  cmd.select_hero = 2;
+  cmd.attack_pressed = cmd.pickup_pressed = cmd.use_hp_potion = true;
+  cmd.equip_inv_idx = 0;
+  for (int i = 0; i < 10; ++i)
+    tod_game_tick(g, &cmd);
+  digest = (unsigned long long)tod_game_digest(g);
+  g2 = calloc(1, sizeof *g2);
+  if (!g2 || tod_game_init_vfs(g2, p.vfs, TOD_START_LEVEL, 99, p.canvas.w, p.canvas.h)) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: save/reload game initialization failed");
+    goto done;
+  }
+  if (save_game_reserved(g, rf, false)) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: save/reload could not save %s", save_display);
+    goto done;
+  }
+  if (opts->endgame)
+    tod_game_enable_endgame(g2, g->difficulty, g->hardcore_enabled, g->world_seed,
+                            g->dungeon_depth, p.has_profile ? &p.profile : NULL, g->clan_id);
+  if (opts->coop_players > 1)
+    tod_game_set_coop_players(g2, (uint8_t)opts->coop_players);
+  if (save_game_reserved(g2, rf, true)) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: save/reload load failed for %s", save_display);
+    goto done;
+  }
+  unsigned long long loaded_digest = (unsigned long long)tod_game_digest(g2);
+  if (loaded_digest != digest) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: save/reload digest mismatch, expected=0x%016llx actual=0x%016llx",
+            digest, loaded_digest);
+    goto done;
+  }
+  rc = 0;
+done:
+  if (rf && tod_platform_reserved_cleanup(rf)) {
+    tod_log(TOD_LOG_ERROR, "smoke-play: save/reload cleanup failed for %s", save_display);
+    rc = 1;
+  }
+  if (rc)
+    tod_log(TOD_LOG_ERROR, "smoke-play failed");
+  else
+    printf("smoke-play: pixels=%zu cache_kib=%zu transitions=%u kills=%u digest=0x%016llx PASS\n",
+           pixels, tod_world_view_cache_bytes(p.wv) / 1024, p.g->transitions, p.g->kills, digest);
+  tod_game_shutdown(g2);
+  free(g2);
+  if (play_shutdown(&p) != 0) rc = 1;
+  return rc;
+}
+
+static void close_modals(tod_world_view *wv)
+{
+  wv->show_help = wv->show_inv = wv->show_portals = false;
+  wv->show_stash = wv->show_cube = wv->show_codex = false;
+  wv->show_stats = false;
+  wv->portal_page = 0;
+}
+
+static void toggle_modal(tod_world_view *wv, bool *field)
+{
+  bool show = !*field;
+  close_modals(wv);
+  *field = show;
+}
+
+static void toggle_side_modal(tod_world_view *wv, bool *field)
+{
+  bool show = !*field;
+  wv->show_help = wv->show_portals = false;
+  wv->show_stash = wv->show_cube = wv->show_codex = false;
+  wv->portal_page = 0;
+  *field = show;
+}
+
+static bool modal_open(const tod_world_view *wv)
+{
+  return wv->show_help || wv->show_inv || wv->show_portals ||
+         wv->show_stash || wv->show_cube || wv->show_codex || wv->show_stats;
+}
+
+static bool save_screenshot(const tod_canvas *canvas)
+{
+  char prefix[48];
+  char path[64];
+  time_t now = time(NULL);
+  if (now == (time_t)-1)
+    return false;
+  const struct tm *stamp = localtime(&now);
+  if (!stamp ||
+      !strftime(prefix, sizeof prefix, "Screenshots/todport-%Y%m%d-%H%M%S", stamp))
+    return false;
+#ifdef _WIN32
+  if (_mkdir("Screenshots") != 0 && errno != EEXIST)
+#else
+  if (mkdir("Screenshots", 0755) != 0 && errno != EEXIST)
+#endif
+    return false;
+  for (int n = 0; n < 1000; ++n) {
+    snprintf(path, sizeof path, "%s-%03d.png", prefix, n);
+    if (tod_presenter_save_png(canvas->rgba, canvas->w, canvas->h, canvas->stride, path) == 0)
+      return true;
+    if (errno != EEXIST)
+      return false;
+  }
+  return false;
+}
+
+static int run_playable(const char *gamedir, const launch_opts *opts,
+                        const char *load_path, const char *quick, const char *autosave,
+                        unsigned long long seed, tod_rdrv rdrv, uint32_t tick_hz,
+                        const char *settings_path,
+                        const tod_settings *settings, tod_tickclock *tc)
+{
+  play_session p = {0};
+  tod_input input;
+  uint8_t prev_keys[TOD_KEY_COUNT] = {0};
+  uint32_t prev_mouse = 0;
+  bool prev_lalt = false, prev_hc_dead = false;
+  int rc = 1, inv_slot = 0, stash_slot = 0;
+  int inv_hero = 0;
+  const bool resuming_save = load_path != NULL && *load_path != '\0';
+  bool quick_saved = resuming_save && strcmp(quick, load_path) == 0;
+  bool autosave_saved = false;
+  bool autosave_pending = false;
+  const uint32_t autosave_interval = tick_hz * 120u;
+  uint32_t autosave_ticks = 0;
+  if (play_init(&p, gamedir, opts, seed, rdrv, resuming_save) ||
+      (load_path && save_game(p.g, load_path, true)))
+    goto done;
+  tod_game *g = p.g;
+  if (p.has_profile && p.profile_dir && g->profile_needs_commit) {
+    if (commit_profile(&p) != 0) {
+      tod_log(TOD_LOG_ERROR, "Fatal: could not persist vault crash recovery");
+      rc = 1;
+      goto done;
+    }
+    g->profile_needs_commit = false;
+  }
+  tod_world_view *wv = p.wv;
+  tod_canvas *c = &p.canvas;
+  uint64_t prev_vault_seq = g->vault_seq;
+  tod_game_set_canvas_size(g, c->w, c->h);
+  tod_input_init(&input);
+  tod_input_load_bindings(&input, settings);
+  tod_log(TOD_LOG_INFO, "playable: %u Hz fixed tick", tick_hz);
+  tod_window_set_cursor_visible(!(wv->ui.loaded && wv->ui.cursor_game.rgba &&
+                                  c->w >= 800 && c->h >= 600));
+  uint64_t last = tod_now_ns();
+  while (!tod_window_pump_events()) {
+    if (p.pres.w != c->w || p.pres.h != c->h) {
+      tod_canvas resized;
+      if (tod_canvas_init(&resized, p.pres.w, p.pres.h))
+        goto done;
+      tod_canvas_free(c);
+      *c = resized;
+      tod_game_set_canvas_size(g, c->w, c->h);
+      tod_window_set_cursor_visible(!(wv->ui.loaded && wv->ui.cursor_game.rgba &&
+                                      c->w >= 800 && c->h >= 600));
+    }
+    tod_input_set_viewport(&input, c->w, c->h);
+    tod_input_pump(&input);
+    uint64_t now = tod_now_ns();
+    uint32_t due = tod_tickclock_advance(tc, now - last);
+    last = now;
+    bool screenshot = false;
+    for (uint32_t t = 0; t < due; ++t) {
+      tod_game_cmd cmd = idle;
+      const tod_cmd *mouse = tod_input_cmd(&input, TOD_SEAT_MKB);
+      int mx = (int)mouse->pointer_x, my = (int)mouse->pointer_y;
+      wv->mouse_x = mx;
+      wv->mouse_y = my;
+      uint32_t clicks = input.mouse_pressed | (mouse->pointer_buttons & ~prev_mouse);
+#define EDGE(k) (input.key_pressed[TOD_KEY_##k] || (input.key_held[TOD_KEY_##k] && !prev_keys[TOD_KEY_##k]))
+#define ACTION(a) (UINT32_C(1) << TOD_ACT_##a)
+      bool interact = EDGE(U) || EDGE(RETURN);
+      bool left = (clicks & 1u) || (!EDGE(RETURN) && (mouse->pressed & ACTION(GAME_PRIMARY)));
+      bool lalt = input.key_held[TOD_KEY_LALT] != 0;
+      bool *modal = NULL;
+      if (EDGE(F1)) modal = &wv->show_help;
+      if (EDGE(F11)) {
+        if (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]) {
+          tod_display_mode mode = tod_presenter_display(&p.pres);
+          mode = (tod_display_mode)((mode + 1) % TOD_DISP_COUNT);
+          tod_presenter_set_display(&p.pres, mode);
+          const char *name = tod_display_mode_name(mode);
+          persist_video_setting(settings_path, "display", name);
+          char msg[64];
+          snprintf(msg, sizeof msg, "Display: %s", name);
+          tod_game_push_msg(g, msg);
+        } else {
+          tod_window_set_fullscreen(&p.win, !tod_window_is_fullscreen(&p.win));
+          persist_video_setting(settings_path, "fullscreen",
+                                tod_window_is_fullscreen(&p.win) ? "1" : "0");
+        }
+      }
+      if (EDGE(F12)) screenshot = true;
+      if (EDGE(I)) { toggle_side_modal(wv, &wv->show_inv); if ((wv->show_inv || wv->show_stats) && g->coop_players <= 1) inv_hero = g->active_hero; }
+      if (EDGE(P)) modal = &wv->show_portals;
+      if (EDGE(V)) modal = &wv->show_stash;
+      if (EDGE(C)) {
+        if (g->endgame_enabled) modal = &wv->show_cube;
+        else { toggle_side_modal(wv, &wv->show_stats); if ((wv->show_inv || wv->show_stats) && g->coop_players <= 1) inv_hero = g->active_hero; }
+      }
+      if (EDGE(TAB)) { toggle_side_modal(wv, &wv->show_stats); if ((wv->show_inv || wv->show_stats) && g->coop_players <= 1) inv_hero = g->active_hero; }
+      if (EDGE(X)) modal = &wv->show_codex;
+      if (EDGE(M)) wv->show_map = !wv->show_map;
+      if (EDGE(Q)) toggle_modal(wv, g->endgame_enabled ? &wv->show_codex : &wv->show_help);
+      if (modal) {
+        toggle_modal(wv, modal);
+        if ((wv->show_inv || wv->show_stats) && g->coop_players <= 1)
+          inv_hero = g->active_hero;
+      }
+      if (EDGE(ESCAPE)) close_modals(wv);
+      bool any_modal = modal_open(wv);
+      if (EDGE(F5) && !g->hardcore_dead) {
+        int saved = save_checkpoint(&p, quick, &quick_saved);
+        if (saved == -2) {
+          rc = 1;
+          goto done;
+        }
+        if (saved == 0)
+          tod_game_push_msg(g, "Game saved");
+      }
+      if (EDGE(F9) && !g->hardcore_dead) {
+        bool released_fresh = p.has_profile && p.fresh_clan_unsaved;
+        uint64_t fresh_id = g->clan_id, fresh_nonce = g->clan_nonce;
+        if (released_fresh)
+          tod_endgame_profile_release_clan_id(&p.profile, fresh_id);
+        if (save_game(g, quick, true) == 0) {
+          p.fresh_clan_unsaved = false;
+          quick_saved = true;
+          autosave_pending = false;
+          if (p.has_profile && p.profile_dir && g->profile_needs_commit) {
+            if (commit_profile(&p) != 0) {
+              tod_log(TOD_LOG_ERROR, "Fatal: could not persist vault crash recovery");
+              rc = 1;
+              goto done;
+            }
+            g->profile_needs_commit = false;
+          }
+          tod_game_set_canvas_size(g, c->w, c->h);
+          prev_vault_seq = g->vault_seq;
+          prev_hc_dead = g->hardcore_dead;
+        } else if (released_fresh &&
+                   tod_endgame_profile_restore_clan(&p.profile, fresh_id, fresh_nonce) != 0) {
+          tod_log(TOD_LOG_ERROR, "Fatal: could not restore Hardcore clan reservation");
+          rc = 1;
+          goto done;
+        }
+      }
+      for (int i = 0; i < TOD_GAME_PARTY; ++i)
+        if (input.key_pressed[TOD_KEY_1 + i] || (input.key_held[TOD_KEY_1 + i] && !prev_keys[TOD_KEY_1 + i])) {
+          if (wv->show_portals) {
+            bool orig_portals = tod_world_view_orig_modal_ready(wv, c->w, c->h);
+            size_t base = orig_portals ? (size_t)wv->portal_page * 5u : 0u;
+            if (base >= g->gate_count) base = 0;
+            size_t gidx = base + (size_t)i;
+            if (gidx < g->gate_count) cmd.teleport_gate_idx = (int8_t)gidx;
+          } else if (wv->show_stash) {
+            if (!g->hardcore_dead) cmd.stash_transfer_idx = (int8_t)(i + 1);
+          } else if (wv->show_cube) {
+            cmd.cube_recipe = (int8_t)(i + 1);
+          } else if (wv->show_inv || wv->show_stats) {
+            inv_hero = i;
+          } else if (!any_modal && g->coop_players <= 1) {
+            cmd.select_hero = (int8_t)i;
+          }
+        }
+      wv->inv_target_hero = (int8_t)inv_hero;
+      bool modal_consumed = false;
+      int mod_row = -1;
+      tod_wv_modal_hit mhit = (left && any_modal)
+                              ? tod_world_view_modal_hit(wv, g, c->w, c->h, mx, my, &mod_row)
+                              : TOD_WV_MOD_NONE;
+      if (mhit != TOD_WV_MOD_NONE) modal_consumed = true;
+      if (mhit == TOD_WV_MOD_CLOSE) {
+        if (wv->show_stats && wv->show_inv) {
+          if (mx < (c->w - 800) / 2 + 400) wv->show_stats = false;
+          else wv->show_inv = false;
+        } else {
+          close_modals(wv);
+        }
+      } else if (mhit == TOD_WV_MOD_PREV_HERO) {
+        inv_hero = (inv_hero + TOD_GAME_PARTY - 1) % TOD_GAME_PARTY;
+        wv->inv_target_hero = (int8_t)inv_hero;
+      } else if (mhit == TOD_WV_MOD_NEXT_HERO) {
+        inv_hero = (inv_hero + 1) % TOD_GAME_PARTY;
+        wv->inv_target_hero = (int8_t)inv_hero;
+      } else if (mhit == TOD_WV_MOD_OPEN_CUBE) {
+        toggle_modal(wv, g->endgame_enabled ? &wv->show_cube : &wv->show_stats);
+      } else if (mhit == TOD_WV_MOD_OPEN_STASH) {
+        toggle_modal(wv, g->endgame_enabled ? &wv->show_stash : &wv->show_portals);
+      } else if (mhit == TOD_WV_MOD_PORTAL_TAB && mod_row >= 0 && mod_row < 4) {
+        wv->portal_page = (uint8_t)mod_row;
+      }
+      any_modal = wv->show_help || wv->show_inv || wv->show_portals ||
+                  wv->show_stash || wv->show_cube || wv->show_codex || wv->show_stats;
+      bool hud_consumed = false;
+      if (left && !modal_consumed) {
+        tod_wv_hud_action hact = tod_world_view_hud_hit(wv, g, c->w, c->h, mx, my);
+        if (hact != TOD_WV_HUD_NONE) {
+          hud_consumed = true;
+          if (hact >= TOD_WV_HUD_HERO_0 && hact <= TOD_WV_HUD_HERO_3) {
+            int hi = (int)(hact - TOD_WV_HUD_HERO_0);
+            if (wv->show_inv || wv->show_stats) inv_hero = hi;
+            else if (g->coop_players <= 1) cmd.select_hero = (int8_t)hi;
+          } else if (hact == TOD_WV_HUD_STATS) {
+            toggle_side_modal(wv, &wv->show_stats);
+            if (wv->show_stats && g->coop_players <= 1) inv_hero = g->active_hero;
+          } else if (hact == TOD_WV_HUD_TASK_TACTICS) {
+            toggle_modal(wv, &wv->show_stats);
+            if (wv->show_stats && g->coop_players <= 1) inv_hero = g->active_hero;
+          } else if (hact == TOD_WV_HUD_INV) {
+            toggle_side_modal(wv, &wv->show_inv);
+            if (wv->show_inv && g->coop_players <= 1) inv_hero = g->active_hero;
+          } else if (hact == TOD_WV_HUD_SWITCH_WPN) {
+            int cur_wpn = -1, next_wpn = -1;
+            for (int i = 0; i < TOD_GAME_INV_MAX; ++i) {
+              const tod_game_item *item = &g->inv[i];
+              if (item->occupied && item->equipped_by == (int8_t)g->active_hero &&
+                  (item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW)) {
+                cur_wpn = i;
+                break;
+              }
+            }
+            for (int off = 1; off <= TOD_GAME_INV_MAX; ++off) {
+              int i = ((cur_wpn >= 0 ? cur_wpn : -1) + off) % TOD_GAME_INV_MAX;
+              const tod_game_item *item = &g->inv[i];
+              if (item->occupied && item->equipped_by < 0 &&
+                  (item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW)) {
+                next_wpn = i;
+                break;
+              }
+            }
+            if (next_wpn >= 0) {
+              cmd.equip_inv_idx = (int8_t)next_wpn;
+              cmd.equip_target = (uint8_t)(g->active_hero + 1);
+            } else {
+              toggle_side_modal(wv, &wv->show_inv);
+              if (wv->show_inv && g->coop_players <= 1) inv_hero = g->active_hero;
+            }
+          } else if (hact == TOD_WV_HUD_TASKBAR) {
+            wv->show_taskbar = !wv->show_taskbar;
+          } else if (hact == TOD_WV_HUD_BELT_HP) {
+            cmd.use_hp_potion = true;
+          } else if (hact == TOD_WV_HUD_BELT_KI) {
+            cmd.use_ki_potion = true;
+          } else if (hact == TOD_WV_HUD_DAIMYO) {
+            toggle_modal(wv, &wv->show_portals);
+          } else if (hact == TOD_WV_HUD_TASK_MAP) {
+            wv->show_map = !wv->show_map;
+          } else if (hact == TOD_WV_HUD_TASK_QUEST) {
+            toggle_modal(wv, g->endgame_enabled ? &wv->show_codex : &wv->show_help);
+          } else if (hact == TOD_WV_HUD_TASK_SPELL) {
+            toggle_modal(wv, g->endgame_enabled ? &wv->show_cube : &wv->show_help);
+          } else if (hact == TOD_WV_HUD_TASK_CHAT) {
+            toggle_modal(wv, &wv->show_help);
+          }
+          wv->inv_target_hero = (int8_t)inv_hero;
+          any_modal = wv->show_help || wv->show_inv || wv->show_portals ||
+                      wv->show_stash || wv->show_cube || wv->show_codex || wv->show_stats;
+        }
+      }
+      if (wv->show_inv) {
+        bool orig_inv = tod_world_view_orig_modal_ready(wv, c->w, c->h);
+        int step = orig_inv
+                   ? (EDGE(RIGHT) - EDGE(LEFT)) + 10 * (EDGE(DOWN) - EDGE(UP))
+                   : (EDGE(DOWN) - EDGE(UP)) + (TOD_GAME_INV_MAX / 2) * (EDGE(RIGHT) - EDGE(LEFT));
+        inv_slot = ((inv_slot + step) % TOD_GAME_INV_MAX + TOD_GAME_INV_MAX) % TOD_GAME_INV_MAX;
+        int slot = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
+        if (slot == 30) {
+          if (g->health_potions > 0) cmd.use_hp_potion = true;
+          slot = -1;
+        } else if (slot == 31) {
+          if (g->ki_potions > 0) cmd.use_ki_potion = true;
+          slot = -1;
+        } else if (slot >= 0 && slot < TOD_GAME_INV_MAX) {
+          inv_slot = slot;
+        } else {
+          slot = -1;
+        }
+        wv->inv_cursor = (int8_t)inv_slot;
+        if (EDGE(G) && !g->hardcore_dead) cmd.inv_to_stash_idx = (int8_t)(inv_slot + 1);
+        if (slot >= 0 || interact) {
+          if (g->inv[inv_slot].occupied && g->inv[inv_slot].kind == TOD_LOOT_WAYSTONE) {
+            if (tod_game_activate_waystone(g, inv_slot) == 0)
+              close_modals(wv);
+          } else {
+            cmd.equip_inv_idx = (int8_t)inv_slot;
+            cmd.equip_target = (uint8_t)(inv_hero + 1);
+          }
+        }
+      } else if (wv->show_portals) {
+        if (tod_world_view_orig_modal_ready(wv, c->w, c->h)) {
+          size_t max_page = g->gate_count > 0 ? (g->gate_count - 1u) / 5u : 0u;
+          if (max_page > 3u) max_page = 3u;
+          if (wv->portal_page > max_page) wv->portal_page = (uint8_t)max_page;
+          if (EDGE(LEFT) && wv->portal_page > 0) --wv->portal_page;
+          if (EDGE(RIGHT) && wv->portal_page < max_page) ++wv->portal_page;
+        } else {
+          wv->portal_page = 0;
+        }
+        int row = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
+        if (row >= 0) cmd.teleport_gate_idx = (int8_t)row;
+        if (cmd.teleport_gate_idx >= 0) {
+          wv->show_portals = false;
+          wv->portal_page = 0;
+        }
+      } else if (wv->show_stash) {
+        int rows = TOD_ENDGAME_STASH_MAX / 2;
+        int step = EDGE(DOWN) - EDGE(UP) + rows * (EDGE(RIGHT) - EDGE(LEFT));
+        stash_slot = (stash_slot + step + TOD_ENDGAME_STASH_MAX) % TOD_ENDGAME_STASH_MAX;
+        int slot = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
+        if (slot >= 0) stash_slot = slot;
+        wv->stash_cursor = (int8_t)stash_slot;
+        if (!g->hardcore_dead && (slot >= 0 || interact))
+          cmd.stash_transfer_idx = (int8_t)(stash_slot + 1);
+      } else if (wv->show_cube) {
+        int row = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
+        if (row >= 0) cmd.cube_recipe = (int8_t)(row + 1);
+      } else if (!any_modal) {
+        cmd.toggle_loot_highlight = EDGE(L) || lalt != prev_lalt;
+        cmd.reset_world_pressed = EDGE(R);
+        if (g->coop_players > 1) {
+          cmd.move_dx = (int8_t)(!!input.key_held[TOD_KEY_D] - !!input.key_held[TOD_KEY_A]);
+          cmd.move_dy = (int8_t)(!!input.key_held[TOD_KEY_S] - !!input.key_held[TOD_KEY_W]);
+          cmd.attack_pressed = EDGE(SPACE) || (clicks & 4u);
+          for (int seat = 1; seat < g->coop_players; ++seat) {
+            const tod_cmd *pad = tod_input_cmd(&input, seat);
+            float dx = pad ? pad->move_x : 0, dy = pad ? pad->move_y : 0;
+            bool attack = pad && (pad->pressed & ACTION(GAME_PRIMARY));
+            if (seat == 1) {
+              dx += !!input.key_held[TOD_KEY_RIGHT] - !!input.key_held[TOD_KEY_LEFT];
+              dy += !!input.key_held[TOD_KEY_DOWN] - !!input.key_held[TOD_KEY_UP];
+              attack |= EDGE(RSHIFT);
+            }
+            cmd.seat_move_dx[seat] = (int8_t)((dx > 0) - (dx < 0));
+            cmd.seat_move_dy[seat] = (int8_t)((dy > 0) - (dy < 0));
+            cmd.seat_attack[seat] = attack;
+          }
+        } else {
+          float dx = mouse->move_x, dy = mouse->move_y;
+          for (int seat = 1; seat < TOD_SEATS; ++seat) {
+            const tod_cmd *pad = tod_input_cmd(&input, seat);
+            if (!pad) continue;
+            dx += pad->move_x;
+            dy += pad->move_y;
+            cmd.attack_pressed |= (pad->pressed & ACTION(GAME_PRIMARY)) != 0;
+            interact |= (pad->pressed & ACTION(GAME_SECONDARY)) != 0;
+          }
+          cmd.move_dx = (int8_t)((dx > 0) - (dx < 0));
+          cmd.move_dy = (int8_t)((dy > 0) - (dy < 0));
+          cmd.attack_pressed |= EDGE(SPACE) || (clicks & 4u) || (mouse->pressed & ACTION(GAME_SECONDARY));
+        }
+        cmd.interact_pressed = interact;
+        cmd.pickup_pressed = EDGE(G);
+        cmd.use_hp_potion |= EDGE(H);
+        cmd.use_ki_potion |= EDGE(K) || EDGE(E);
+        if (left && !hud_consumed && !modal_consumed) {
+          tod_coop_hud hud;
+          tod_coop_hud_layout(&hud, &g->coop, c->w, c->h);
+          cmd.click_world = mx >= 0 && mx < c->w && my >= 0 && my < hud.gameplay_h;
+          cmd.click_world_x = (int32_t)g->cam_x + mx;
+          cmd.click_world_y = (int32_t)g->cam_y + my;
+        }
+      }
+#undef ACTION
+#undef EDGE
+      memcpy(prev_keys, input.key_held, sizeof prev_keys);
+      prev_mouse = mouse->pointer_buttons;
+      prev_lalt = lalt;
+      tod_input_new_frame(&input);
+      bool req_stash = !g->hardcore_dead &&
+                       (cmd.stash_transfer_idx > 0 || cmd.inv_to_stash_idx > 0);
+      if (req_stash && (!p.has_profile || !p.profile_dir)) {
+        cmd.stash_transfer_idx = 0;
+        cmd.inv_to_stash_idx = 0;
+        tod_game_push_msg(g, "Shared Vault requires --profile-dir");
+      } else if (req_stash && (!quick_saved || p.fresh_clan_unsaved)) {
+        int saved = save_checkpoint(&p, quick, &quick_saved);
+        if (saved == -2) {
+          rc = 1;
+          goto done;
+        }
+        if (saved != 0) {
+          cmd.stash_transfer_idx = 0;
+          cmd.inv_to_stash_idx = 0;
+        }
+      }
+      bool vault_transfer = p.has_profile && !g->hardcore_dead &&
+                            (cmd.stash_transfer_idx > 0 || cmd.inv_to_stash_idx > 0);
+      tod_game_item prev_inv[TOD_GAME_INV_MAX];
+      uint64_t prev_vseq = g->vault_seq;
+      if (vault_transfer)
+        memcpy(prev_inv, g->inv, sizeof prev_inv);
+      uint32_t transitions = g->transitions;
+      tod_game_tick(g, &cmd);
+      if (vault_transfer && p.profile_dir && g->vault_seq != prev_vault_seq) {
+        if (persist_vault_transfer(&p, quick, prev_inv, prev_vseq) == -2) {
+          rc = 1;
+          goto done;
+        }
+        prev_vault_seq = g->vault_seq;
+      }
+      if (p.has_profile && p.profile_dir && g->hardcore_dead && !prev_hc_dead) {
+        p.fresh_clan_unsaved = false;
+        if (commit_profile(&p) != 0) {
+          tod_log(TOD_LOG_ERROR, "Fatal: could not persist Hardcore Fallen Ledger");
+          rc = 1;
+          goto done;
+        }
+        prev_hc_dead = true;
+      }
+      if (g->hardcore_ledger_error) {
+        tod_log(TOD_LOG_ERROR, "Fatal: Hardcore Fallen Ledger full");
+        rc = 1;
+        goto done;
+      }
+      if (autosave && !g->hardcore_dead && !(g->endgame_enabled && g->hardcore_enabled)) {
+        autosave_pending |= g->transitions != transitions;
+        if (autosave_ticks < autosave_interval)
+          ++autosave_ticks;
+        if ((autosave_pending || autosave_ticks == autosave_interval) && !modal_open(wv)) {
+          autosave_pending = false;
+          if (autosave_ticks == autosave_interval)
+            autosave_ticks = 0;
+          if (save_checkpoint(&p, autosave, &autosave_saved) == -2)
+            goto done;
+        }
+      }
+    }
+    tod_world_view_render(wv, c, g);
+    if (screenshot)
+      tod_game_push_msg(g, save_screenshot(c) ? "Screenshot saved" : "Screenshot failed");
+    if (tod_presenter_present_rgba(&p.pres, c->rgba, c->w, c->h, c->stride))
+      goto done;
+    if (!due) tod_sleep_ms(1);
+  }
+  rc = 0;
+done:
+  tod_window_set_cursor_visible(true);
+  if (play_shutdown(&p) != 0) rc = 1;
+  if (rc) tod_log(TOD_LOG_ERROR, "playable mode failed");
+  return rc;
+}
+
+static int parse_clamped(const char *arg, int min, int max)
+{
+  long n = strtol(arg, NULL, 10);
+  return n < min ? min : n > max ? max : (int)n;
+}
+
+int main(int argc, char **argv)
+{
+  const char *settings_path = "settings.ini";
+  const char *gamedir_override = NULL;
+  const char *save_path = NULL, *load_path = NULL;
+  long run_ticks = -1;
+  long replay_ticks = -1;
+  long smoke_ticks = -1;
+  unsigned long long replay_seed = 1; /* stable default: --replay alone is a gate */
+  launch_opts opts = {.coop_players = 1, .display = TOD_DISP_SHARP2X, .scale = 1,
+                      .difficulty = TOD_DIFF_BASE, .start_depth = 1};
+  bool has_endgame_seed = false, no_vsync = false, continue_game = false;
+  launch_opts overrides = {.display = TOD_DISP_COUNT, .fullscreen = -1};
+  bool has_difficulty_override = false;
+  uint32_t tick_hz = TOD_TICK_HZ_PROVISIONAL;
+  tod_settings settings;
+  tod_tickclock tc;
+  int i;
+
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--ticks") == 0 && i + 1 < argc) {
+      run_ticks = strtol(argv[++i], NULL, 10);
+      if (run_ticks < 0)
+        run_ticks = 0;
+    } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
+      replay_ticks = strtol(argv[++i], NULL, 10);
+      if (replay_ticks < 0)
+        replay_ticks = 0;
+    } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+      replay_seed = strtoull(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--settings") == 0 && i + 1 < argc) {
+      settings_path = argv[++i];
+    } else if (strcmp(argv[i], "--gamedir") == 0 && i + 1 < argc) {
+      gamedir_override = argv[++i];
+    } else if (strcmp(argv[i], "--patch3") == 0 && i + 1 < argc) {
+      overrides.patch3 = argv[++i];
+    } else if (strcmp(argv[i], "--coop") == 0 && i + 1 < argc) {
+      overrides.coop_players = parse_clamped(argv[++i], 1, 4);
+    } else if (strcmp(argv[i], "--difficulty") == 0 && i + 1 < argc) {
+      if (!tod_difficulty_parse(argv[++i], &overrides.difficulty)) {
+        tod_log(TOD_LOG_ERROR, "invalid difficulty: %s", argv[i]);
+        return 2;
+      }
+      has_difficulty_override = true;
+    } else if (strcmp(argv[i], "--mod-dir") == 0 && i + 1 < argc) {
+      overrides.mod_dir = argv[++i];
+    } else if (strcmp(argv[i], "--endgame") == 0) {
+      overrides.endgame = true;
+    } else if (strcmp(argv[i], "--endgame-seed") == 0 && i + 1 < argc) {
+      opts.endgame_seed = strtoull(argv[++i], NULL, 0);
+      has_endgame_seed = true;
+    } else if (strcmp(argv[i], "--depth") == 0 && i + 1 < argc) {
+      const char *arg = argv[++i];
+      while (*arg == ' ' || *arg == '\t' || *arg == '\n' ||
+             *arg == '\r' || *arg == '\f' || *arg == '\v')
+        ++arg;
+      unsigned long depth = *arg == '-' ? 0 : strtoul(arg, NULL, 10);
+      opts.start_depth = depth < 1 ? 1 : depth > UINT32_MAX ? UINT32_MAX : (uint32_t)depth;
+    } else if (strcmp(argv[i], "--hardcore") == 0) {
+      overrides.hardcore = true;
+    } else if (strcmp(argv[i], "--profile-dir") == 0 && i + 1 < argc) {
+      overrides.profile_dir = argv[++i];
+    } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+      overrides.width = parse_clamped(argv[++i], 320, 4096);
+    } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+      overrides.height = parse_clamped(argv[++i], 240, 4096);
+    } else if (strcmp(argv[i], "--display") == 0) {
+      if (i + 1 == argc) {
+        tod_log(TOD_LOG_ERROR, "--display requires a mode");
+        return 2;
+      }
+      if (!tod_display_mode_parse(argv[++i], &overrides.display)) {
+        tod_log(TOD_LOG_ERROR, "invalid display mode: %s", argv[i]);
+        return 2;
+      }
+    } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
+      overrides.scale = parse_clamped(argv[++i], 1, 8);
+    } else if (strcmp(argv[i], "--no-vsync") == 0) {
+      no_vsync = true;
+    } else if (strcmp(argv[i], "--fullscreen") == 0) {
+      overrides.fullscreen = 1;
+    } else if (strcmp(argv[i], "--windowed") == 0) {
+      overrides.fullscreen = 0;
+    } else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
+      overrides.start_level = argv[++i];
+    } else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) {
+      save_path = argv[++i];
+    } else if (strcmp(argv[i], "--load") == 0 && i + 1 < argc) {
+      load_path = argv[++i];
+    } else if (strcmp(argv[i], "--continue") == 0) {
+      continue_game = true;
+    } else if (strcmp(argv[i], "--smoke-play") == 0 && i + 1 < argc) {
+      smoke_ticks = strtol(argv[++i], NULL, 10);
+      if (smoke_ticks < 0)
+        smoke_ticks = 0;
+    } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
+      tod_log_set_level(parse_level(argv[++i]));
+    } else if (strcmp(argv[i], "--version") == 0) {
+      printf("todport %s\n", tod_version());
+      return 0;
+    } else {
+      usage(argv[0]);
+      return strcmp(argv[i], "--help") == 0 ? 0 : 2;
+    }
+  }
+
+  tod_settings_init(&settings);
+  if (tod_settings_load(&settings, settings_path) == 0)
+    tod_log(TOD_LOG_INFO, "settings: %zu entries from %s", settings.count,
+            settings_path);
+  else
+    tod_log(TOD_LOG_WARN, "settings: %s unreadable — using defaults",
+            settings_path);
+  /* The settings store stays live through the playable and smoke loops. */
+  apply_settings(&settings, &opts, &tick_hz);
+  const char *gamedir = apply_game_settings(&settings, settings_path, &opts);
+  if (gamedir_override)
+    gamedir = gamedir_override;
+  if (overrides.patch3)
+    opts.patch3 = overrides.patch3;
+  if (overrides.mod_dir)
+    opts.mod_dir = overrides.mod_dir;
+  if (overrides.profile_dir)
+    opts.profile_dir = overrides.profile_dir;
+  if (overrides.start_level)
+    opts.start_level = overrides.start_level;
+  if (has_difficulty_override)
+    opts.difficulty = overrides.difficulty;
+  if (overrides.coop_players)
+    opts.coop_players = overrides.coop_players;
+  opts.endgame = opts.endgame || overrides.endgame;
+  opts.hardcore = opts.hardcore || overrides.hardcore;
+  if (overrides.width)
+    opts.width = overrides.width;
+  if (overrides.height)
+    opts.height = overrides.height;
+  if (overrides.display != TOD_DISP_COUNT)
+    opts.display = overrides.display;
+  if (overrides.scale)
+    opts.scale = overrides.scale;
+  if (overrides.fullscreen >= 0)
+    opts.fullscreen = overrides.fullscreen;
+  if (!has_endgame_seed)
+    opts.endgame_seed = replay_seed;
+
+  tod_tickclock_init(&tc, tick_hz, 5);
+
+  if (replay_ticks >= 0) {
+    /* L0-5 determinism gate: the seed fixes both the world RNG stream and
+     * the input script, so identical (N, seed) arguments must print the
+     * identical digest on every architecture — the L0-7 board gate
+     * string-matches this line against the x86_64 run */
+    tod_sim_state sim;
+    tod_sim_script script;
+    tod_sim_input in;
+    long li;
+
+    tod_sim_init(&sim, replay_seed);
+    tod_sim_script_init(&script, replay_seed);
+    for (li = 0; li < replay_ticks; li++) {
+      tod_sim_script_next(&script, &in);
+      tod_sim_tick(&sim, &in);
+    }
+    printf("replay: %ld ticks seed=%llu digest=0x%016llx\n", replay_ticks,
+           replay_seed, (unsigned long long)tod_sim_digest(&sim));
+    return 0;
+  }
+
+  if (run_ticks >= 0) {
+    /* headless board-smoke path: exact tick count, no window, no wall
+     * clock — deterministic by construction (L0-5 adds state hashing) */
+    long li;
+    for (li = 0; li < run_ticks; li++)
+      tc.total_ticks++; /* sim tick stub */
+    printf("headless: %llu ticks @ %u Hz (dt=%llu ns)\n",
+           (unsigned long long)tc.total_ticks, tick_hz,
+           (unsigned long long)tc.dt_ns);
+    return 0;
+  }
+
+  tod_rdrv rdrv = parse_driver(tod_settings_get(&settings, "video.driver", "auto"));
+  if (smoke_ticks >= 0) {
+    if (save_path && *save_path) {
+      tod_log(TOD_LOG_ERROR,
+              "--smoke-play uses a private temporary save directory and does not accept --save");
+      return 2;
+    }
+    if (!gamedir || !*gamedir) {
+      tod_log(TOD_LOG_ERROR, "--smoke-play requires --gamedir or settings game.dir");
+      return 2;
+    }
+    /* Smoke reads the window output directly into the canvas at 1:1. */
+    opts.fullscreen = 0;
+    opts.display = TOD_DISP_SHARP2X;
+    opts.scale = 1;
+    return run_smoke_play(gamedir, &opts, replay_seed, rdrv, smoke_ticks);
+  }
+  tod_presenter_want_vsync(opts.vsync && !no_vsync);
+  if (gamedir && *gamedir) {
+    const char *quick = (save_path && *save_path) ? save_path
+                        : (load_path && *load_path) ? load_path : TOD_QUICKSAVE;
+    const char *slash = strrchr(quick, '/');
+    const char *basename = slash ? slash + 1 : quick;
+    size_t dir_len = (size_t)(basename - quick);
+    char *autosave = NULL;
+    if (strcmp(basename, TOD_AUTOSAVE) != 0) {
+      autosave = malloc(dir_len + sizeof TOD_AUTOSAVE);
+      if (autosave) {
+        memcpy(autosave, quick, dir_len);
+        memcpy(autosave + dir_len, TOD_AUTOSAVE, sizeof TOD_AUTOSAVE);
+      }
+    }
+    if (!autosave)
+      tod_log(TOD_LOG_DEBUG, "autosave: could not derive a separate path beside %s", quick);
+    struct stat st;
+    if (continue_game && !load_path && autosave && !(opts.endgame && opts.hardcore) &&
+        stat(autosave, &st) == 0 &&
+#ifdef _WIN32
+        (st.st_mode & _S_IFMT) == _S_IFREG)
+#else
+        S_ISREG(st.st_mode))
+#endif
+      load_path = autosave;
+    int rc = run_playable(gamedir, &opts, load_path, quick, autosave, replay_seed,
+                          rdrv, tick_hz, settings_path, &settings, &tc);
+    free(autosave);
+    return rc;
+  }
+
+  {
+    tod_window win;
+    tod_presenter pres;
+    tod_scene scene;
+    tod_input input;
+    uint64_t last;
+    int quit = 0;
+
+    if (tod_window_init(&win, opts.width, opts.height, opts.fullscreen) != 0)
+      return 1;
+    if (tod_presenter_init(&pres, &win, rdrv) != 0) {
+      tod_window_shutdown(&win);
+      return 1;
+    }
+    /* L0-4: mouse+KB reference (seat 0), pad hotplug/seat adoption, touch
+     * menu-only; the gameplay context is the L0 default — menus flip it when
+     * the UI slices land. Bindings ride the settings store. */
+    tod_input_init(&input);
+    tod_input_load_bindings(&input, &settings);
+    tod_input_set_viewport(&input, win.width, win.height);
+    /* placeholder content until real scenes arrive (sprite slice, L2): the
+     * deterministic L0-3 gate pattern, so every present exercises the same
+     * bit-exact path the render gate asserts */
+    tod_scene_test_pattern(&scene, opts.width, opts.height);
+    tod_log(TOD_LOG_INFO, "loop start: %u Hz fixed tick, catch-up clamp %u",
+            tick_hz, tc.max_catchup);
+    last = tod_now_ns();
+    while (!quit) {
+      uint64_t now, frame_ns;
+      uint32_t due, t;
+
+      quit = tod_window_pump_events();
+      tod_input_pump(&input);
+      now = tod_now_ns();
+      frame_ns = now - last;
+      last = now;
+      due = tod_tickclock_advance(&tc, frame_ns);
+      for (t = 0; t < due; t++)
+        ; /* sim tick stub — L0-5 hashes state here */
+      tod_presenter_present(&pres, &scene);
+      tod_input_new_frame(&input); /* edges consumed; clear for next frame */
+      if (due == 0)
+        tod_sleep_ms(1); /* spare frame budget: yield until next tick */
+    }
+    tod_presenter_shutdown(&pres);
+    tod_window_shutdown(&win);
+    tod_log(TOD_LOG_INFO, "loop exit after %llu ticks",
+            (unsigned long long)tc.total_ticks);
+  }
+  return 0;
+}

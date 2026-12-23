@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)
+
+if(NOT DEFINED TOD_AARCH64_SYSROOT OR TOD_AARCH64_SYSROOT STREQUAL "")
+  set(TOD_AARCH64_SYSROOT "$ENV{TOD_AARCH64_SYSROOT}" CACHE PATH "AArch64 sysroot" FORCE)
+endif()
+if(TOD_AARCH64_SYSROOT STREQUAL "")
+  message(FATAL_ERROR "Set TOD_AARCH64_SYSROOT to an aarch64 Debian/Ubuntu sysroot containing libSDL2-dev (e.g. made with debootstrap --arch=arm64 + apt install libsdl2-dev)")
+endif()
+set(CMAKE_SYSROOT "${TOD_AARCH64_SYSROOT}")
+
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+
+set(ENV{PKG_CONFIG_SYSROOT_DIR} "${CMAKE_SYSROOT}")
+set(ENV{PKG_CONFIG_LIBDIR} "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/pkgconfig:${CMAKE_SYSROOT}/usr/share/pkgconfig")
+set(ENV{PKG_CONFIG_PATH} "")
