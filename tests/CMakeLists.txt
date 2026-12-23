@@ -154,3 +154,7 @@ target_compile_definitions(test_endgame PRIVATE
 target_link_libraries(test_endgame PRIVATE
   tod_render tod_sim tod_platform tod_fmt tod_vfs tod_core)
 add_test(NAME endgame COMMAND test_endgame)
+
+add_executable(test_audio test_audio.c)
+target_link_libraries(test_audio PRIVATE tod_audio tod_core)
+add_test(NAME audio COMMAND test_audio)

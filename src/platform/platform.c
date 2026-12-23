@@ -344,6 +344,7 @@ static const struct {
   { TOD_KEY_H,       "h",       SDLK_h },
   { TOD_KEY_I,       "i",       SDLK_i },
   { TOD_KEY_K,       "k",       SDLK_k },
+  { TOD_KEY_O,       "o",       SDLK_o },
   { TOD_KEY_P,       "p",       SDLK_p },
   { TOD_KEY_U,       "u",       SDLK_u },
   { TOD_KEY_F1,      "f1",      SDLK_F1 },

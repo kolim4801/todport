@@ -22,6 +22,7 @@ enum {
     TOD_GAME_MAX_PATH = 64,
     TOD_GAME_MAX_MSGS = 6,
     TOD_GAME_MAX_VISITED = 64,
+    TOD_GAME_AUDIO_MAX = 32,
     TOD_GAME_SAVE_MAX_BYTES = 2304 * 1024
 };
 
@@ -32,6 +33,28 @@ typedef enum tod_actor_anim {
     TOD_ANIM_HIT,
     TOD_ANIM_DEATH
 } tod_actor_anim;
+
+typedef enum {
+    TOD_AUD_EV_ATTACK = 1,
+    TOD_AUD_EV_HIT,
+    TOD_AUD_EV_DEATH,
+    TOD_AUD_EV_PICKUP,
+    TOD_AUD_EV_EQUIP,
+    TOD_AUD_EV_POTION,
+    TOD_AUD_EV_DOOR,
+    TOD_AUD_EV_PORTAL,
+    TOD_AUD_EV_LEVEL_UP,
+    TOD_AUD_EV_CUBE
+} tod_game_audio_kind;
+
+typedef struct {
+    tod_game_audio_kind kind;
+    char actor_id[64];
+    uint8_t armor_tier;
+    uint8_t weapon_slot;
+    int32_t world_x;
+    int32_t world_y;
+} tod_game_audio_ev;
 
 typedef enum tod_loot_kind {
     TOD_LOOT_GOLD = 0,
@@ -219,7 +242,12 @@ typedef struct tod_game {
     tod_endgame_profile *profile; /* Borrowed, NULL in Base Parity. */
     bool profile_needs_commit;
     uint64_t emlt_opened[8];
+    /* Transient FIFO. Readers drain it with tod_game_clear_audio_events(). */
+    tod_game_audio_ev audio_events[TOD_GAME_AUDIO_MAX];
+    uint8_t audio_event_count;
 } tod_game;
+
+void tod_game_clear_audio_events(tod_game *g);
 
 void tod_game_init_synthetic(tod_game *g, uint64_t seed,
                              int32_t canvas_w, int32_t canvas_h);

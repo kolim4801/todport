@@ -1160,6 +1160,7 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     g->prop_count = tmp->prop_count;
     memcpy(g->emlt_opened, tmp->emlt_opened, sizeof g->emlt_opened);
     memset(g->popups, 0, sizeof g->popups);
+    tod_game_clear_audio_events(g);
     tod_game_push_msg(g, "Loaded saved game");
     free(g->visited);
     g->visited = tmp->visited;

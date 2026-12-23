@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TOD_VERSION "0.2.1" /* keep in sync with project() in CMakeLists.txt */
+#define TOD_VERSION "0.3.0" /* keep in sync with project() in CMakeLists.txt */
 
 /* Provisional bootstrap rate (D-005): 30 ticks/s until RE evidence (P-01)
  * locks the original quantisation — tracked as OPEN-018 in MASTER-PLAN §9. */

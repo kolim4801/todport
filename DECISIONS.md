@@ -20,8 +20,14 @@ of clean-room teams.
 **Accepted, binding owner/repository policy.** C11 only, SDL2, CMake + Ninja,
 clang/gcc, no Python, no C++ core. Tools/helpers also use C11. Additional
 dependencies need a written measured size/licence justification before adoption.
-Codec and installer libraries remain undecided. No static LGPL library linkage
-in releases. Build in `build/`; set `TMPDIR` to a directory with enough space.
+Other codec and installer libraries remain undecided. No static LGPL library
+linkage in releases. Build in `build/`; set `TMPDIR` to a directory with enough space.
+
+Phase 3 Slice 3a approves the existing `lieff/minimp3` CC0 1.0 Public
+Domain header from the sibling revenant-port project. The unchanged header is
+76,831 bytes and provides MP3 decoding through one C11 translation unit with
+no transitive library dependencies. MP3 is required for raw music and
+MPEG Layer-3 WAV playback.
 
 ## D-003 — Additions freeze and input/reference requirements
 

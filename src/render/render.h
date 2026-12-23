@@ -104,6 +104,7 @@ bool tod_display_mode_parse(const char *s, tod_display_mode *out);
 
 /* Sets the vsync request for subsequent presenter initialization. */
 void tod_presenter_want_vsync(bool enabled);
+bool tod_presenter_set_vsync(tod_presenter *p, bool enabled);
 
 /* 0 on success, -1 on failure (logged via tod_log). Honours the dummy video
  * driver so ctest and board smoke runs stay headless. */

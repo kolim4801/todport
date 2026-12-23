@@ -2,7 +2,7 @@
 # throne-of-darkness port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(todport VERSION 0.2.1 LANGUAGES C)
+project(todport VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -87,6 +87,8 @@ target_sources(tod_vfs PRIVATE src/vfs/lot.c)
 target_sources(tod_fmt PRIVATE src/fmt/xml_bin.c src/fmt/s8.c src/fmt/s8_anim.c src/fmt/world.c)
 target_sources(tod_render PRIVATE src/render/canvas.c src/render/world_view.c)
 target_sources(tod_sim PRIVATE src/sim/game.c src/sim/game_save.c src/sim/mod_overlay.c src/sim/endgame.c)
+target_sources(tod_audio PRIVATE src/audio/audio_decode.c src/audio/mp3_decode.c src/audio/audio_game.c)
+target_include_directories(tod_audio PRIVATE ${CMAKE_SOURCE_DIR}/third_party/minimp3)
 
 # "May consume" layering per the ARCHITECTURE.md module contracts (L0-1:
 # identity stubs only; SDL2 arrives with L0-2 platform). The input<->ui
@@ -120,7 +122,11 @@ target_link_libraries(tod_ui PUBLIC tod_core tod_input)
 # L0-3: render consumes the platform adapters (window handle, logging) and
 # SDL2 for presentation — the scene API itself stays SDL-free (render.h).
 target_link_libraries(tod_render PUBLIC tod_core tod_fmt tod_sim tod_platform ${TOD_SDL2_TARGET})
-target_link_libraries(tod_audio PUBLIC tod_core tod_fmt)
+target_link_libraries(tod_audio PUBLIC tod_core tod_fmt tod_vfs tod_platform ${TOD_SDL2_TARGET})
+target_link_libraries(tod_audio PRIVATE tod_sim)
+if(NOT WIN32)
+  target_link_libraries(tod_audio PUBLIC m)
+endif()
 
 add_executable(todport src/main.c)
 target_link_libraries(todport PRIVATE

@@ -139,7 +139,7 @@ const tod_cmd *tod_input_cmd(const tod_input *in, int seat);
 void tod_input_new_frame(tod_input *in);
 
 /* --- Seat registry (couch-coop groundwork) -------------------------------- */
-/* 0 = mouse+KB (only ever seat TOD_SEAT_MKB), 1 = pad index, -1 = free. */
+/* Seat TOD_SEAT_MKB returns 0. Other seats return a zero-based pad index or -1. */
 int tod_input_seat_owner(const tod_input *in, int seat);
 /* Explicit session reassignment (ARCHITECTURE.md: reconnected pads never
  * steal seats automatically). Frees the pad's previous seat. 0 on success. */

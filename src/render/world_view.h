@@ -130,13 +130,55 @@ typedef enum {
     TOD_WV_MOD_OPEN_CUBE,
     TOD_WV_MOD_OPEN_STASH,
     TOD_WV_MOD_PORTAL_TAB,
-    TOD_WV_MOD_ROW
+    TOD_WV_MOD_ROW,
+    TOD_WV_MOD_OPT_DEC,
+    TOD_WV_MOD_OPT_INC,
+    TOD_WV_MOD_OPT_SAVE,
+    TOD_WV_MOD_OPT_LOAD,
+    TOD_WV_MOD_OPT_RESUME,
+    TOD_WV_MOD_OPT_QUIT
 } tod_wv_modal_hit;
+
+enum { TOD_WV_SAVE_SLOTS = 5 };
+enum {
+    TOD_OPT_DISPLAY = 0, TOD_OPT_FULLSCREEN, TOD_OPT_VSYNC,
+    TOD_OPT_MASTER, TOD_OPT_MUSIC, TOD_OPT_SFX, TOD_OPT_MUTE, TOD_OPT_PROMPTS,
+    TOD_OPT_SLOT_BASE = 8, TOD_OPT_RESUME = 13, TOD_OPT_QUIT = 14,
+    TOD_OPT_ROW_COUNT = 15
+};
+
+typedef enum {
+    TOD_PROMPTS_AUTO = 0, TOD_PROMPTS_ON = 1, TOD_PROMPTS_OFF = 2
+} tod_prompts_mode;
+
+typedef struct {
+    bool occupied;
+    char summary[48];
+} tod_wv_save_slot_info;
+
+typedef struct {
+    int display_mode;
+    bool fullscreen;
+    bool vsync;
+    int master_vol;
+    int music_vol;
+    int sfx_vol;
+    bool muted;
+    tod_prompts_mode prompts_mode;
+    bool hardcore_locked;
+    tod_wv_save_slot_info slots[TOD_WV_SAVE_SLOTS];
+} tod_wv_options_state;
+
+typedef struct {
+    uint8_t connected_pads;
+    int8_t seat_owner[4]; /* Seat 0 is MKB. Other seats store a pad index or -1. */
+} tod_wv_prompt_state;
 
 typedef struct {
     const tod_vfs *vfs;
     tod_font font;
     tod_font ui_font;
+    tod_font compact_font;
     bool has_ui_font;
     tod_wv_ui_art ui;
     char synced_level[64];
@@ -152,6 +194,10 @@ typedef struct {
     uint64_t use_seq;
     bool show_help, show_inv, show_portals, show_stash, show_cube, show_codex;
     bool show_stats, show_taskbar, show_map;
+    bool show_options;
+    int8_t options_cursor;
+    tod_wv_options_state opt_state;
+    tod_wv_prompt_state prompt_state;
     uint8_t portal_page;
     int32_t mouse_x, mouse_y;
     int8_t inv_target_hero;

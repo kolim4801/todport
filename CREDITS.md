@@ -3,6 +3,7 @@
 - **Aklimovich** — Overhaul & Balance Patch v1.8, distributed through Nexus Mods.
 - **The Throne Patch 1.3.2 beta community authors** — the patch distributed through The Patches Scrolls.
 - **SDL2 contributors** — SDL2 is available under the zlib license.
+- **minimp3 (lieff/minimp3)** — CC0 1.0 Public Domain.
 - **GOG.com** — source of the user's own copy of Throne of Darkness.
 - **Click Entertainment and Sierra** — rights holders of the original game. This project is not affiliated with them.
 

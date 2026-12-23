@@ -225,6 +225,16 @@ void tod_presenter_want_vsync(bool enabled)
   want_vsync = enabled;
 }
 
+bool tod_presenter_set_vsync(tod_presenter *p, bool enabled)
+{
+  p->vsync = enabled;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+  if (p->renderer)
+    return SDL_RenderSetVSync((SDL_Renderer *)p->renderer, enabled ? 1 : 0) == 0;
+#endif
+  return false;
+}
+
 int tod_presenter_init(tod_presenter *p, const tod_window *w, tod_rdrv drv)
 {
   SDL_Window *win = (SDL_Window *)w->window;

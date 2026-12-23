@@ -1,9 +1,75 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* audio: stream/mix queues and event playback (ARCHITECTURE.md). L0-1 skeleton. */
 #ifndef TOD_AUDIO_H
 #define TOD_AUDIO_H
 
-/* Component id as listed in ARCHITECTURE.md / tod_components(). */
+#include "audio/audio_decode.h"
+#include "vfs/vfs.h"
+
+enum {
+  TOD_AUDIO_MAX_VOICES = 16,
+  TOD_AUDIO_CACHE_MAX_SLOTS = 64,
+  TOD_AUDIO_CACHE_MAX_BYTES = 16u * 1024u * 1024u
+};
+
+typedef struct tod_audio_voice {
+  const tod_audio_clip *clip;
+  uint32_t pos;
+  uint8_t gain;
+  int8_t pan;
+  bool loop;
+  bool active;
+} tod_audio_voice;
+
+typedef struct tod_audio_mixer {
+  int master, music, sfx;
+  bool muted;
+  tod_audio_voice voices[TOD_AUDIO_MAX_VOICES];
+  const tod_audio_clip *music_clip;
+  uint32_t music_pos;
+  uint32_t music_fade;
+} tod_audio_mixer;
+
+typedef struct tod_audio_cache_slot {
+  const char *path; /* Borrowed from VFS. */
+  tod_audio_clip clip;
+  uint64_t last_used;
+} tod_audio_cache_slot;
+
+typedef struct tod_audio_system {
+  const tod_vfs *vfs;
+  uint32_t dev; /* SDL_AudioDeviceID, or zero in null mode. */
+  tod_audio_mixer mixer;
+  tod_audio_cache_slot cache[TOD_AUDIO_CACHE_MAX_SLOTS];
+  size_t cache_bytes;
+  uint64_t cache_clock;
+  tod_audio_clip music;
+  char music_path[256];
+} tod_audio_system;
+
 const char *tod_audio_component(void);
+void tod_audio_mixer_init(tod_audio_mixer *m);
+void tod_audio_mixer_set_volumes(tod_audio_mixer *m, int master, int music, int sfx,
+                                 bool muted);
+/* Gain is 0..100 percent, pan is -100 (left) to +100 (right); both are clamped.
+ * Returns 0 if played, 1 if the voice pool is full, or -1 for an empty clip. */
+int tod_audio_mixer_play_clip(tod_audio_mixer *m, const tod_audio_clip *clip,
+                             uint8_t gain, int8_t pan, bool loop);
+/* Mixer clips are borrowed. Pass NULL to clear the music track. */
+void tod_audio_mixer_set_music(tod_audio_mixer *m, const tod_audio_clip *clip);
+void tod_audio_mixer_stop_clip(tod_audio_mixer *m, const tod_audio_clip *clip);
+void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frames);
+
+/* Keep the system at a fixed address and the VFS alive through shutdown.
+ * Call the system API from one control thread. The SDL callback is synchronized
+ * internally. A NULL VFS permits mixer-only use. */
+int tod_audio_init(tod_audio_system *sys, const tod_vfs *vfs, bool open_device);
+void tod_audio_shutdown(tod_audio_system *sys);
+void tod_audio_set_volumes(tod_audio_system *sys, int master, int music, int sfx,
+                           bool muted);
+/* Gain and pan use the same clamped percentage ranges as mixer clips.
+ * Returns 0 if played, 1 if the voice pool is full, or -1 on load/decode failure. */
+int tod_audio_play_vfs(tod_audio_system *sys, const char *vfs_path, uint8_t gain,
+                       int8_t pan);
+int tod_audio_play_music_vfs(tod_audio_system *sys, const char *vfs_path);
 
 #endif

@@ -5,10 +5,12 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 ## Features
 
 - Original visual and gameplay parity work, with an 800×600 default and `sharp`, `linear`, `sharp2x`, and `crt` display modes.
-- Shared-screen local co-op for up to four players, controller support, and touch for menus.
+- Shared-screen local co-op for up to four players, controller support, on-screen gamepad and co-op prompts, and touch for menus.
+- Native audio with original MP3 level music and WAV/MP3 sound effects.
+- In-game Options & Save Slots menu (`O`, `Esc`, or gamepad Start) with live display, audio, and prompt controls and five numbered save slots.
 - Optional hash-verified Aklimovich v1.8 difficulty overlay and procedural endgame.
 - Autosave and `--continue` to resume; `--load` takes precedence.
-- Installers for Linux, Windows, and macOS, with offline all-mods and light variants. The game currently has no audio.
+- Installers for Linux, Windows, and macOS, with offline all-mods and light variants.
 
 ## Download
 
@@ -18,7 +20,7 @@ Download a package from [GitHub Releases](../../releases). You must supply your 
 - **Windows 64-bit:** `todport-VERSION-win64-all-mods-setup.exe` or the light `todport-VERSION-win64-setup.exe`; portable ZIPs are also available.
 - **macOS Apple Silicon:** `todport-VERSION-macos-arm64-all-mods.dmg` or the light `todport-VERSION-macos-arm64.dmg`.
 
-All-mods packages work offline and include Aklimovich 1.8. They also bundle Throne Patch 1.3.2 beta under `mods/extras`; the engine does not use it. Light packages contain no mods.
+All-mods packages work offline and include Aklimovich 1.8. They also bundle Throne Patch 1.3.2 beta as an archive under `mods/extras/`; the engine does not use it. Light packages contain no mods.
 
 ## Install
 
@@ -65,6 +67,12 @@ Verified side-by-side against `Throne.exe` in its native environment:
 ## 1–4 Player Local Couch Co-op
 
 Launch with `--coop 1..4` for shared-screen local co-op. Color-coded ground rings identify each player, while a dynamic centroid camera with a screen-boundary guard keeps the party framed together.
+
+Gamepad and co-op control prompts can be set to `auto`, `on`, or `off` through the Options menu or `ui.prompts`. Press `F1` for help.
+
+## Native Audio and Options
+
+The native audio engine plays original MP3 level music and WAV/MP3 sound effects from the game archives. Open Options & Save Slots with `O`, `Esc`, or gamepad Start to change display mode, fullscreen, VSync, audio volumes, mute, and prompt mode live. The five numbered slots use `todport_slot1.todsav` through `todport_slot5.todsav` and preserve Hardcore, Profile, and Vault invariants.
 
 ## Opt-In Hash-Verified Aklimovich v1.8 Runtime Overlay
 
@@ -117,7 +125,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | **`Q`** | Toggle **Quest Log / Help** (opens Codex in `--endgame`) |
 | **`P`** | Toggle **Waystone / Gate Portals** modal |
 | **`F5` / `F9`** | Quick Save (`F5`) · Vault checkpoint commit (`F9`) |
-| **`F1` / `Esc`** | Toggle Help (`F1`) · Close open modals (`Esc`) |
+| **`F1` / `O` / `Esc`** | Toggle Help (`F1`) · Open Options (`O` / `Esc`); `Esc` also closes open modals |
 
 ## CLI Launch Options (`todport`)
 
@@ -125,6 +133,8 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | :--- | :--- |
 | `--gamedir PATH` | Path to unmodified retail or GOG *Throne of Darkness* archives (default from `settings.ini` `game.dir`) |
 | `--settings PATH` | Alternative `settings.ini` path |
+| `--mute` | Mute audio |
+| `--no-audio` | Disable audio output |
 | `--width N`, `--height N` | Window size (`320..4096`, default **`800×600`**) |
 | `--coop N` | Local shared-screen player count (`1..4`, default `1`) |
 | `--difficulty D` | `base`, `easy`, `medium`, or `hard` (default `base`) |
@@ -173,6 +183,11 @@ paths resolve against the settings file's directory.
 | `video.display` | `sharp2x` | `sharp`, `linear`, `sharp2x`, or `crt` |
 | `video.scale` | `1` | Window scale (1–8) |
 | `video.vsync` | `1` | Vsync when nonzero |
+| `audio.master` | `80` | Master volume (0–100) |
+| `audio.music` | `70` | Music volume (0–100) |
+| `audio.sfx` | `90` | Sound effects volume (0–100) |
+| `audio.mute` | `0` | Mute audio when nonzero |
+| `ui.prompts` | `auto` | On-screen control prompts: `auto`, `on`, or `off` |
 | `tick.hz` | `30` | Simulation tick rate (1–1000; provisional) |
 | `game.dir` | unset | Game installation directory |
 | `game.mod_dir` | unset | Extracted Aklimovich tier directory root |

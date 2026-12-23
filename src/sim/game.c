@@ -81,8 +81,42 @@ static bool ci_eq(const char *s, const char *t)
 
 static void copy_text(char *dst, size_t cap, const char *src)
 {
-    if (src && *src)
-        (void)snprintf(dst, cap, "%s", src);
+    if (src && *src && cap) {
+        size_t len = strlen(src);
+        if (len >= cap)
+            len = cap - 1;
+        memmove(dst, src, len);
+        dst[len] = '\0';
+    }
+}
+
+void tod_game_clear_audio_events(tod_game *g)
+{
+    if (g)
+        g->audio_event_count = 0;
+}
+
+static void push_audio_event(tod_game *g, tod_game_audio_kind kind, const char *actor_id,
+                             uint8_t armor_tier, uint8_t weapon_slot, int32_t x, int32_t y)
+{
+    if (g->audio_event_count >= TOD_GAME_AUDIO_MAX)
+        return;
+    tod_game_audio_ev *ev = &g->audio_events[g->audio_event_count++];
+    *ev = (tod_game_audio_ev){
+        .kind = kind, .armor_tier = armor_tier, .weapon_slot = weapon_slot,
+        .world_x = x, .world_y = y
+    };
+    copy_text(ev->actor_id, sizeof ev->actor_id, actor_id);
+}
+
+static void push_hero_audio(tod_game *g, tod_game_audio_kind kind, const tod_game_hero *h)
+{
+    push_audio_event(g, kind, h->id, h->armor_tier, h->weapon_slot, px(h->x), px(h->y));
+}
+
+static void push_actor_audio(tod_game *g, tod_game_audio_kind kind, const tod_game_actor *a)
+{
+    push_audio_event(g, kind, a->id, 0, 0, px(a->x), px(a->y));
 }
 
 static int32_t add_stat(int32_t value, int64_t delta)
@@ -987,6 +1021,7 @@ static int change_level(tod_game *g, const char *level_name, const char *point_n
     char msg[96];
     (void)snprintf(msg, sizeof msg, "Entered %s", g->display_name);
     tod_game_push_msg(g, msg);
+    push_hero_audio(g, TOD_AUD_EV_PORTAL, &g->party[living_actor_owner(g)]);
     return 0;
 
 fail:
@@ -1065,6 +1100,7 @@ int tod_game_init_vfs(tod_game *g, const tod_vfs *vfs, const char *start_level,
         if (tod_game_change_level(g, start_level && *start_level ? start_level :
                                   "Citadel1_Shrine", NULL) == 0) {
             g->transitions = 0;
+            tod_game_clear_audio_events(g);
             tod_game_push_msg(g, "Welcome to Throne of Darkness");
             return 0;
         }
@@ -1178,6 +1214,7 @@ static int load_endgame_level(tod_game *g, const char *level, const char *point,
         populate_endgame_level(g);
     else if (!restored_features)
         populate_endgame_features(g, NULL);
+    push_hero_audio(g, TOD_AUD_EV_PORTAL, &g->party[living_actor_owner(g)]);
     return 0;
 }
 
@@ -1353,12 +1390,15 @@ static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t
     a->hit_stun = 6;
     a->attack_cd = a->anim_tick = 0;
     a->anim = TOD_ANIM_HIT;
+    if (dmg > 0)
+        push_actor_audio(g, TOD_AUD_EV_HIT, a);
     push_popup(g, px(a->x), offset_px(px(a->y), -24), dmg, dmg >= 28, false);
     if (a->hp > 0)
         return;
 
     a->alive = false;
     a->anim = TOD_ANIM_DEATH;
+    push_actor_audio(g, TOD_AUD_EV_DEATH, a);
     ++g->kills;
     char msg[96];
     (void)snprintf(msg, sizeof msg, "%s defeated!", a->display_name);
@@ -1373,6 +1413,7 @@ static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t
         h->str = add_stat(h->str, 3);
         h->weapon_min = add_stat(h->weapon_min, 2);
         h->weapon_max = add_stat(h->weapon_max, 3);
+        push_hero_audio(g, TOD_AUD_EV_LEVEL_UP, h);
         (void)snprintf(msg, sizeof msg, "%s reached level %" PRId32 "!",
                        h->display_name, h->level);
         tod_game_push_msg(g, msg);
@@ -1434,6 +1475,8 @@ static void pickup_loot(tod_game *g, const tod_game_hero *h)
         if (count) {
             *count = add_stat(*count, loot->amount);
             loot->active = false;
+            push_audio_event(g, TOD_AUD_EV_PICKUP, h->id, h->armor_tier, h->weapon_slot,
+                             loot->x, loot->y);
             continue;
         }
         if (loot->kind < TOD_LOOT_SWORD || loot->kind > TOD_LOOT_UBER_FRAGMENT)
@@ -1457,6 +1500,8 @@ static void pickup_loot(tod_game *g, const tod_game_hero *h)
             if (loot->codex_id < tod_endgame_codex_count())
                 tod_endgame_codex_record(g->profile, loot->codex_id);
             loot->active = false;
+            push_audio_event(g, TOD_AUD_EV_PICKUP, h->id, h->armor_tier, h->weapon_slot,
+                             loot->x, loot->y);
             break;
         }
     }
@@ -1492,6 +1537,7 @@ static void equip_item(tod_game *g, int idx, uint8_t target)
     if (!armor)
         h->weapon_class = item->kind == TOD_LOOT_BOW ? TOD_WEAPON_BOW : TOD_WEAPON_SWORD;
     update_weapon(h);
+    push_hero_audio(g, TOD_AUD_EV_EQUIP, h);
 }
 
 static void aim_step(int64_t *dx, int64_t *dy, uint32_t distance, int32_t speed)
@@ -1565,13 +1611,15 @@ static bool animate(tod_actor_anim *anim, uint16_t *tick, uint16_t *stun,
     return false;
 }
 
-static bool open_nearby_emlt(tod_game *g, int32_t hx, int32_t hy,
+static bool open_nearby_emlt(tod_game *g, const tod_game_hero *h,
                              int32_t radius, bool doors_only)
 {
     if (!g || !g->level_loaded || !g->lex.ocols)
         return false;
     int64_t best_d2 = (int64_t)radius * radius + 1;
     int32_t best_id = -1;
+    int32_t best_x = 0, best_y = 0;
+    int32_t hx = px(h->x), hy = px(h->y);
     bool best_door = false;
     for (size_t i = 0; i < g->lex.ocol_count; ++i) {
         const tod_world_lex_ocol *oc = &g->lex.ocols[i];
@@ -1590,6 +1638,8 @@ static bool open_nearby_emlt(tod_game *g, int32_t hx, int32_t hy,
         if (d2 < best_d2) {
             best_d2 = d2;
             best_id = oc->emlt_id;
+            best_x = cx;
+            best_y = cy;
             best_door = oc->vertex_count == 2u;
         }
     }
@@ -1597,6 +1647,9 @@ static bool open_nearby_emlt(tod_game *g, int32_t hx, int32_t hy,
         return false;
     g->emlt_opened[(size_t)best_id >> 6] |= 1ull << ((unsigned)best_id & 63u);
     tod_game_push_msg(g, best_door ? "Opened door" : "Cleared obstacle");
+    if (best_door)
+        push_audio_event(g, TOD_AUD_EV_DOOR, h->id, h->armor_tier, h->weapon_slot,
+                         best_x, best_y);
     return true;
 }
 
@@ -1636,6 +1689,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
             h->anim_tick = 0;
             h->attack_cd = ATTACK_TICKS;
             h->attack_did_hit = false;
+            push_hero_audio(g, TOD_AUD_EV_ATTACK, h);
         }
         if (a)
             h->facing = tod_anim_dir8_from_screen_delta(a->x - h->x, a->y - h->y, h->facing);
@@ -1644,7 +1698,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
             if (in_range || (!a && h->is_ranged))
                 hero_strike(g, i, target, d);
             else if (!a && !h->is_ranged)
-                open_nearby_emlt(g, px(h->x), px(h->y), 72, false);
+                open_nearby_emlt(g, h, 72, false);
         }
         h->anim = TOD_ANIM_ATTACK;
         return;
@@ -1686,7 +1740,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
         h->facing = tod_anim_dir8_from_screen_delta(dx, dy, h->facing);
         anim = step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
         if (anim == TOD_ANIM_NEUTRAL && g->level_loaded &&
-            open_nearby_emlt(g, px(h->x), px(h->y), 28, true))
+            open_nearby_emlt(g, h, 28, true))
             anim = step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
     } else if (active && h->has_move_target) {
         bool waypoint = h->path_idx < h->path_len;
@@ -1694,7 +1748,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
         int64_t ty = (int64_t)(waypoint ? h->path[h->path_idx].y : h->target_y) * FP;
         anim = move_toward(g, &h->x, &h->y, &h->facing, tx, ty, h->speed_px);
         if (anim == TOD_ANIM_NEUTRAL && g->level_loaded &&
-            open_nearby_emlt(g, px(h->x), px(h->y), 28, true))
+            open_nearby_emlt(g, h, 28, true))
             anim = move_toward(g, &h->x, &h->y, &h->facing, tx, ty, h->speed_px);
         if ((anim == TOD_ANIM_NEUTRAL || (h->x == tx && h->y == ty)) &&
             (!waypoint || ++h->path_idx == h->path_len))
@@ -1730,6 +1784,7 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
             a->attack_cd = ATTACK_TICKS;
             a->anim_tick = 0;
             a->attack_did_hit = false;
+            push_actor_audio(g, TOD_AUD_EV_ATTACK, a);
         }
         a->facing = tod_anim_dir8_from_screen_delta(h->x - a->x, h->y - a->y, a->facing);
         if (!a->attack_did_hit && a->anim_tick >= clamp64(a->attack_hit_frame, 0, ATTACK_TICKS - 1)) {
@@ -1743,6 +1798,9 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
                 h->alive = h->hp > 0;
                 h->hit_stun = h->alive ? 6 : 0;
                 h->anim = h->alive ? TOD_ANIM_HIT : TOD_ANIM_DEATH;
+                push_hero_audio(g, TOD_AUD_EV_HIT, h);
+                if (!h->alive)
+                    push_hero_audio(g, TOD_AUD_EV_DEATH, h);
             }
         }
         anim = TOD_ANIM_ATTACK;
@@ -1870,7 +1928,7 @@ static bool interact(tod_game *g, const tod_game_hero *h)
             return true;
         }
     }
-    if (open_nearby_emlt(g, px(h->x), px(h->y), 76, false))
+    if (open_nearby_emlt(g, h, 76, false))
         return false;
     for (size_t i = 0; i < g->actor_count; ++i) {
         const tod_game_actor *a = &g->actors[i];
@@ -1914,10 +1972,11 @@ static void transmute_inventory(tod_game *g, tod_cube_recipe recipe)
                                    g->dungeon_depth, &uber_ready, msg, sizeof msg) == 0) {
         for (size_t i = 0; i < count; ++i)
             tod_game_item_from_record(&records[i], &g->inv[slots[i]]);
+        const tod_game_hero *hero = &g->party[living_actor_owner(g)];
+        push_hero_audio(g, TOD_AUD_EV_CUBE, hero);
         if (uber_ready && !g->uber_portal_open) {
             g->uber_portal_open = true;
             if (!g->in_procedural_dungeon) {
-                const tod_game_hero *hero = &g->party[living_actor_owner(g)];
                 add_uber_entrance(g, px(hero->x), px(hero->y));
             }
         }
@@ -2017,6 +2076,7 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         if (oh->alive && oh->hp < oh->max_hp) {
             --g->health_potions;
             heal_hero(g, oh);
+            push_hero_audio(g, TOD_AUD_EV_POTION, oh);
         }
     }
     if (cmd->use_ki_potion && g->ki_potions > 0) {
@@ -2032,6 +2092,7 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         if (oh->alive && oh->ki < oh->max_ki) {
             --g->ki_potions;
             oh->ki = oh->max_ki;
+            push_hero_audio(g, TOD_AUD_EV_POTION, oh);
         }
     }
     equip_item(g, cmd->equip_inv_idx, cmd->equip_target);

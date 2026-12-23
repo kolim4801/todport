@@ -29,6 +29,7 @@
 #include "platform/platform.h"
 #include "render/canvas.h"
 #include "render/render.h"
+#include "render/world_view.h"
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -312,6 +313,68 @@ out_win:
   return rc;
 }
 
+static int check_options_view(void)
+{
+  static tod_world_view wv;
+  static tod_game game;
+  tod_canvas canvas;
+  static const struct {
+    int w, h, first_y, last_slot_y, bottom_y;
+    int dec_x, inc_x, save_x, load_x, resume_x, quit_x;
+  } layouts[] = {
+    {320, 240,  30, 199, 212, 103, 253, 137, 221,  65, 185},
+    {640, 480,  45, 409, 437, 369, 569, 453, 537, 381, 501},
+    {800, 600, 105, 463, 502, 449, 649, 533, 617, 461, 581}
+  };
+
+  CHECK(tod_world_view_init(&wv, NULL) == 0);
+  wv.show_options = true;
+  wv.opt_state.slots[4].occupied = true;
+  for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; ++i) {
+    int w = layouts[i].w, h = layouts[i].h;
+    const struct { int x, y, row; tod_wv_modal_hit hit; } cases[] = {
+      {layouts[i].dec_x, layouts[i].first_y, 0, TOD_WV_MOD_OPT_DEC},
+      {layouts[i].inc_x, layouts[i].first_y, 0, TOD_WV_MOD_OPT_INC},
+      {layouts[i].save_x, layouts[i].last_slot_y, 4, TOD_WV_MOD_OPT_SAVE},
+      {layouts[i].load_x, layouts[i].last_slot_y, 4, TOD_WV_MOD_OPT_LOAD},
+      {layouts[i].resume_x, layouts[i].bottom_y, -1, TOD_WV_MOD_OPT_RESUME},
+      {layouts[i].quit_x, layouts[i].bottom_y, -1, TOD_WV_MOD_OPT_QUIT},
+      {layouts[i].quit_x, h - 8, -1, TOD_WV_MOD_BG}
+    };
+    CHECK(tod_canvas_init(&canvas, w, h) == 0);
+    tod_game_init_synthetic(&game, 1, w, h);
+    tod_world_view_render(&wv, &canvas, &game);
+    for (size_t j = 0; j < sizeof cases / sizeof cases[0]; ++j) {
+      int row = -2;
+      CHECK(tod_world_view_modal_hit(&wv, &game, w, h, cases[j].x,
+                                    cases[j].y, &row) == cases[j].hit);
+      CHECK(row == cases[j].row);
+    }
+    tod_canvas_free(&canvas);
+  }
+  wv.show_options = false;
+  wv.prompt_state.connected_pads = 1;
+  wv.opt_state.prompts_mode = TOD_PROMPTS_AUTO;
+  CHECK(tod_canvas_init(&canvas, 800, 600) == 0);
+  game.coop_players = 4;
+  tod_world_view_render(&wv, &canvas, &game);
+  size_t bytes = canvas.stride * canvas.h;
+  uint64_t free_seats = tod_fnv1a64(canvas.rgba, bytes);
+  for (int seat = 1; seat <= 3; ++seat) {
+    wv.prompt_state.seat_owner[seat] = 1;
+    tod_world_view_render(&wv, &canvas, &game);
+    uint64_t occupied = tod_fnv1a64(canvas.rgba, bytes);
+    CHECK(occupied != free_seats);
+    wv.prompt_state.seat_owner[seat] = (int8_t)(seat == 1 ? 0 : seat);
+    tod_world_view_render(&wv, &canvas, &game);
+    CHECK(tod_fnv1a64(canvas.rgba, bytes) == occupied);
+    wv.prompt_state.seat_owner[seat] = -1;
+  }
+  tod_canvas_free(&canvas);
+  tod_world_view_shutdown(&wv);
+  return 0;
+}
+
 int main(void)
 {
   tod_scene a, b;
@@ -322,6 +385,7 @@ int main(void)
     setenv("SDL_VIDEODRIVER", "dummy", 1);
 
   CHECK(strcmp(tod_render_component(), "render") == 0);
+  CHECK(check_options_view() == 0);
 
   /* bounded list: overflow drops are counted, never overwritten */
   tod_scene_init(&a);

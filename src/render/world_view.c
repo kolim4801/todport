@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "render/world_view.h"
+#include "render/render.h"
 #include "vfs/vfs_hash.h"
 
 #include <inttypes.h>
@@ -269,9 +270,16 @@ int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs)
     wv->vfs = vfs;
     wv->mouse_x = -1;
     wv->mouse_y = -1;
+    for (size_t i = 1; i < TOD_GAME_PARTY; ++i)
+        wv->prompt_state.seat_owner[i] = -1;
     wv_reset_level(wv);
     if (tod_font_load_vfs(&wv->font, vfs, "Fonts/ANIM_Console/000.s8") != 0)
         return -1;
+    if ((wv->font.glyph_h > 8 || wv->font.glyph_w > 6) &&
+        tod_font_init_builtin(&wv->compact_font) != 0) {
+        tod_font_free(&wv->font);
+        return -1;
+    }
     if (vfs) {
         static const char *const ui_font_paths[] = {
             "Fonts/ANIM_ToolTip/000.s8",
@@ -302,6 +310,7 @@ void tod_world_view_shutdown(tod_world_view *wv)
     for (size_t i = 0; i < TOD_WV_MAX_CHAR_CACHE; ++i)
         wv_free_char(&wv->chars[i]);
     wv_ui_free(&wv->ui);
+    tod_font_free(&wv->compact_font);
     tod_font_free(&wv->ui_font);
     tod_font_free(&wv->font);
     memset(wv, 0, sizeof *wv);
@@ -647,15 +656,22 @@ static bool wv_hit_rect(int32_t mx, int32_t my, int32_t x, int32_t y, int32_t w,
 
 static const int32_t wv_face_x[TOD_GAME_PARTY] = {124, 180, 236, 293};
 
-static bool wv_orig_any_modal(const tod_world_view *wv)
+static bool wv_any_modal(const tod_world_view *wv)
 {
     return wv && (wv->show_inv || wv->show_stats || wv->show_portals ||
-                  wv->show_stash || wv->show_cube || wv->show_codex || wv->show_help);
+                  wv->show_stash || wv->show_cube || wv->show_codex ||
+                  wv->show_help || wv->show_options);
+}
+
+static bool wv_show_quest_button(const tod_world_view *wv)
+{
+    return wv->ui.btn_quest_notify[0].rgba && !wv->show_help && !wv->show_stash &&
+           !wv->show_cube && !wv->show_codex && !wv->show_portals && !wv->show_options;
 }
 
 static bool wv_orig_modal_ready(const tod_world_view *wv, int32_t canvas_w, int32_t canvas_h)
 {
-    if (!wv_orig_ui(wv, canvas_w, canvas_h))
+    if (!wv_orig_ui(wv, canvas_w, canvas_h) || wv->show_options)
         return false;
     if (wv->show_inv || wv->show_stats) {
         return (!wv->show_inv || (wv->ui.inv_bg.rgba != NULL && wv->ui.btn_cancel_l.rgba != NULL)) &&
@@ -732,8 +748,7 @@ tod_wv_hud_action tod_world_view_hud_hit(const tod_world_view *wv, const tod_gam
     }
     int32_t ox, oy;
     wv_orig_origin(canvas_w, canvas_h, &ox, &oy);
-    if (wv->ui.btn_quest_notify[0].rgba &&
-        !wv->show_help && !wv->show_stash && !wv->show_cube && !wv->show_codex && !wv->show_portals &&
+    if (wv_show_quest_button(wv) &&
         wv_hit_rect(mx, my, ox + 20, oy + 402,
                     (int32_t)wv->ui.btn_quest_notify[0].width,
                     (int32_t)wv->ui.btn_quest_notify[0].height))
@@ -772,14 +787,109 @@ tod_wv_hud_action tod_world_view_hud_hit(const tod_world_view *wv, const tod_gam
     return TOD_WV_HUD_NONE;
 }
 
+typedef struct { int32_t x, y, w, h; } wv_rect;
+
+typedef struct {
+    tod_wv_modal_hit hit;
+    int first_row, last_row;
+    int32_t right, width;
+    const char *label;
+} wv_option_button;
+
+static const wv_option_button wv_option_buttons[] = {
+    {TOD_WV_MOD_CLOSE,      -1, -1,                             16,  40, "[X]"},
+    {TOD_WV_MOD_OPT_DEC,     0, TOD_OPT_PROMPTS,                216,  44, "[<]"},
+    {TOD_WV_MOD_OPT_INC,     0, TOD_OPT_PROMPTS,                 16,  44, "[>]"},
+    {TOD_WV_MOD_OPT_SAVE,    TOD_OPT_SLOT_BASE, TOD_OPT_RESUME - 1, 100, 76, "[Save]"},
+    {TOD_WV_MOD_OPT_LOAD,    TOD_OPT_SLOT_BASE, TOD_OPT_RESUME - 1,  16, 76, "[Load]"},
+    {TOD_WV_MOD_OPT_RESUME,  TOD_OPT_RESUME, TOD_OPT_RESUME,     136, 112, "[Resume]"},
+    {TOD_WV_MOD_OPT_QUIT,    TOD_OPT_QUIT, TOD_OPT_QUIT,         16, 112, "[Quit]"}
+};
+
+enum { WV_OPTIONS_HEIGHT = 488, WV_OPTIONS_LINES = TOD_OPT_RESUME + 3 };
+
+static wv_rect wv_options_box(int32_t w, int32_t h)
+{
+    int32_t width = w - 16 < 616 ? w - 16 : 616;
+    int32_t height = h - 16 < WV_OPTIONS_HEIGHT ? h - 16 : WV_OPTIONS_HEIGHT;
+    return (wv_rect){(w - width) / 2, (h - height) / 2, width, height};
+}
+
+static int32_t wv_option_step(wv_rect box)
+{
+    return (box.h - 12) / WV_OPTIONS_LINES;
+}
+
+static int32_t wv_option_row_height(wv_rect box)
+{
+    int32_t step = wv_option_step(box);
+    return step <= 24 ? step - 1 : 24;
+}
+
+static int32_t wv_option_row_y(wv_rect box, int row)
+{
+    if (box.h < WV_OPTIONS_HEIGHT) {
+        int32_t step = wv_option_step(box);
+        int line = row < TOD_OPT_RESUME ? row + 1 + (row >= TOD_OPT_SLOT_BASE)
+                                       : WV_OPTIONS_LINES - 1;
+        return box.y + (box.h - WV_OPTIONS_LINES * step) / 2 + line * step;
+    }
+    if (row < 0)
+        return box.y + 12;
+    if (row < TOD_OPT_SLOT_BASE)
+        return box.y + 48 + row * 28;
+    if (row < TOD_OPT_RESUME)
+        return box.y + 302 + (row - TOD_OPT_SLOT_BASE) * 26;
+    return box.y + 445;
+}
+
+static wv_rect wv_option_button_rect(wv_rect box, const wv_option_button *button, int row)
+{
+    int32_t right = box.w < 400 && button->hit == TOD_WV_MOD_OPT_DEC ? 166 : button->right;
+    return (wv_rect){box.x + box.w - right - button->width,
+                     wv_option_row_y(box, row), button->width, wv_option_row_height(box)};
+}
+
+static bool wv_option_button_enabled(const tod_wv_options_state *opt, tod_wv_modal_hit hit, int row)
+{
+    if (hit == TOD_WV_MOD_OPT_SAVE)
+        return !opt->hardcore_locked;
+    if (hit == TOD_WV_MOD_OPT_LOAD)
+        return !opt->hardcore_locked && opt->slots[row - TOD_OPT_SLOT_BASE].occupied;
+    return true;
+}
+
+static tod_wv_modal_hit wv_options_hit(const tod_world_view *wv, wv_rect box,
+                                      int32_t mx, int32_t my, int *out_row)
+{
+    if (!wv_hit_rect(mx, my, box.x, box.y, box.w, box.h))
+        return TOD_WV_MOD_BG;
+    for (size_t i = 0; i < sizeof wv_option_buttons / sizeof wv_option_buttons[0]; ++i) {
+        const wv_option_button *button = &wv_option_buttons[i];
+        for (int row = button->first_row; row <= button->last_row; ++row) {
+            wv_rect r = wv_option_button_rect(box, button, row);
+            if (!wv_hit_rect(mx, my, r.x, r.y, r.w, r.h))
+                continue;
+            if (!wv_option_button_enabled(&wv->opt_state, button->hit, row))
+                return TOD_WV_MOD_BG;
+            if (out_row && row >= 0 && row < TOD_OPT_RESUME)
+                *out_row = row < TOD_OPT_SLOT_BASE ? row : row - TOD_OPT_SLOT_BASE;
+            return button->hit;
+        }
+    }
+    return TOD_WV_MOD_BG;
+}
+
 tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_game *g,
                                           int32_t canvas_w, int32_t canvas_h,
                                           int32_t mx, int32_t my, int *out_row)
 {
     if (out_row)
         *out_row = -1;
-    if (!wv_orig_any_modal(wv))
+    if (!wv_any_modal(wv))
         return TOD_WV_MOD_NONE;
+    if (wv->show_options)
+        return wv_options_hit(wv, wv_options_box(canvas_w, canvas_h), mx, my, out_row);
     if (!wv_orig_modal_ready(wv, canvas_w, canvas_h)) {
         int rows = 1, cols = 1;
         if (wv->show_inv) { cols = 2; rows = TOD_GAME_INV_MAX / 2; }
@@ -788,7 +898,7 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
         else if (wv->show_stash) { cols = 2; rows = TOD_ENDGAME_STASH_MAX / 2; }
         else if (wv->show_cube) { rows = 4; }
         else if (wv->show_codex) { cols = 2; rows = TOD_ENDGAME_CODEX_MAX / 2; }
-        else { rows = 7; }
+        else { rows = 10; }
         tod_coop_hud hud;
         const tod_coop_state empty = {0};
         tod_coop_hud_layout(&hud, g ? &g->coop : &empty, canvas_w, canvas_h);
@@ -1265,7 +1375,10 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
         "Mouse Move/Attack | WASD/Arrows Move", "1-4 Hero | Space Attack",
         "H Health Potion | K Ki Potion", "G Pickup | U Stairs/Talk",
         "I Inventory | P Portals | F1 Help", "F5 Save | F9 Load",
-        "[Alt/L] Loot Filter | [V] Vault | [C] Cube | [X] Codex | [R] Reset World"
+        "[Alt/L] Loot Filter | [V] Vault | [C] Cube | [X] Codex | [R] Reset World",
+        "O / Esc: Options & Save Slots",
+        "F11 / Shift+F11 / F12: Fullscreen / Display / Shot",
+        "Gamepad: Stick Move, A Attack, B Use, Start Menu"
     };
     static const char *const recipes[] = {
         "[1] 3 Components -> Radiant Core", "[2] Gear + Component -> Reforge",
@@ -1455,6 +1568,112 @@ static const tod_font *wv_ui_font(const tod_world_view *wv)
     return wv->has_ui_font && wv->ui_font.alpha ? &wv->ui_font : &wv->font;
 }
 
+static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
+{
+    static const char *const labels[TOD_OPT_SLOT_BASE] = {
+        "Display", "Fullscreen", "VSync", "Master Vol",
+        "Music Vol", "SFX Vol", "Mute", "Prompts"
+    };
+    static const char *const displays[TOD_DISP_COUNT] = {
+        [TOD_DISP_SHARP] = "Pixel", [TOD_DISP_LINEAR] = "Linear",
+        [TOD_DISP_SHARP2X] = "Sharp 2x", [TOD_DISP_CRT] = "CRT"
+    };
+    static const char *const prompts[] = {"Auto", "On", "Off"};
+    const tod_wv_options_state *opt = &wv->opt_state;
+    char master[16], music[16], sfx[16];
+    snprintf(master, sizeof master, "%d%%", opt->master_vol);
+    snprintf(music, sizeof music, "%d%%", opt->music_vol);
+    snprintf(sfx, sizeof sfx, "%d%%", opt->sfx_vol);
+    const char *const values[TOD_OPT_SLOT_BASE] = {
+        displays[(unsigned)opt->display_mode < TOD_DISP_COUNT ? opt->display_mode : TOD_DISP_SHARP2X],
+        opt->fullscreen ? "On" : "Off", opt->vsync ? "On" : "Off",
+        master, music, sfx, opt->muted ? "On" : "Off",
+        prompts[(unsigned)opt->prompts_mode <= TOD_PROMPTS_OFF ? opt->prompts_mode : TOD_PROMPTS_AUTO]
+    };
+    wv_rect box = wv_options_box(c->w, c->h);
+    int32_t row_h = wv_option_row_height(box);
+    const tod_font *f = wv_ui_font(wv);
+    if (f->glyph_h > row_h - 4 || tod_font_measure_text(f, "[X]", 1) > 36 ||
+        tod_font_measure_text(f, "[<]", 1) > 40 || tod_font_measure_text(f, "[>]", 1) > 40 ||
+        tod_font_measure_text(f, "[Load]", 1) > 72 || tod_font_measure_text(f, "[Save]", 1) > 72)
+        f = &wv->font;
+    if (box.w < 400 || f->glyph_h > row_h - 4)
+        f = wv->compact_font.alpha ? &wv->compact_font : &wv->font;
+    int32_t left = box.x + 16, right = box.x + box.w;
+    int32_t text_dy = (row_h - f->glyph_h) / 2;
+    int32_t slots_y = box.h < WV_OPTIONS_HEIGHT
+                    ? wv_option_row_y(box, TOD_OPT_SLOT_BASE) - wv_option_step(box)
+                    : box.y + 275;
+    tod_canvas_fill_rect(c, 0, 0, c->w, c->h, 0, 0, 0, 148);
+    tod_canvas_fill_rect(c, box.x, box.y, box.w, box.h, 16, 14, 12, 255);
+    tod_canvas_frame_rect(c, box.x, box.y, box.w, box.h, 156, 124, 70, 255);
+    tod_canvas_frame_rect(c, box.x + 3, box.y + 3, box.w - 6, box.h - 6, 84, 66, 38, 255);
+    wv_text_rgba(c, f, left + 6, wv_option_row_y(box, -1) + text_dy, "OPTIONS & SAVE SLOTS", 235, 193, 91);
+    wv_text_rgba(c, f, left + 6, slots_y + text_dy, "Save Slots", 235, 193, 91);
+
+    for (int row = 0; row < TOD_OPT_RESUME; ++row) {
+        int32_t y = wv_option_row_y(box, row);
+        bool selected = wv->options_cursor == row;
+        if (selected) {
+            tod_canvas_fill_rect(c, left, y, box.w - 32, row_h, 55, 43, 26, 255);
+            tod_canvas_frame_rect(c, left, y, box.w - 32, row_h, 235, 193, 91, 220);
+        }
+        if (row < TOD_OPT_SLOT_BASE) {
+            int32_t value_width = tod_font_measure_text(f, values[row], 1);
+            wv_text_rgba(c, f, left + 6, y + text_dy, labels[row], 234, 226, 206);
+            wv_text_rgba(c, f, right - 138 - value_width / 2, y + text_dy, values[row], 234, 226, 206);
+        } else {
+            int slot = row - TOD_OPT_SLOT_BASE;
+            const tod_wv_save_slot_info *info = &opt->slots[slot];
+            char line[64];
+            snprintf(line, sizeof line, "Slot %d: %.48s", slot + 1, info->occupied ? info->summary : "Empty");
+            line[strcspn(line, "\r\n")] = '\0';
+            wv_fit_text(f, line, box.w - 204);
+            wv_text_rgba(c, f, left + 6, y + text_dy, line, 234, 226, 206);
+        }
+    }
+
+    for (size_t i = 0; i < sizeof wv_option_buttons / sizeof wv_option_buttons[0]; ++i) {
+        const wv_option_button *button = &wv_option_buttons[i];
+        int32_t label_width = tod_font_measure_text(f, button->label, 1);
+        for (int row = button->first_row; row <= button->last_row; ++row) {
+            wv_rect r = wv_option_button_rect(box, button, row);
+            bool enabled = wv_option_button_enabled(opt, button->hit, row);
+            bool active = enabled && ((row >= TOD_OPT_RESUME && wv->options_cursor == row) ||
+                          wv_hit_rect(wv->mouse_x, wv->mouse_y, r.x, r.y, r.w, r.h));
+            tod_canvas_fill_rect(c, r.x, r.y, r.w, r.h, active ? 71 : 32, active ? 55 : 27, 21, 255);
+            tod_canvas_frame_rect(c, r.x, r.y, r.w, r.h,
+                                  active ? 235 : enabled ? 128 : 64,
+                                  active ? 193 : enabled ? 102 : 57,
+                                  active ? 91 : enabled ? 58 : 46, 255);
+            wv_text_rgba(c, f, r.x + (r.w - label_width) / 2, r.y + text_dy, button->label,
+                         enabled ? 234 : 118, enabled ? 226 : 112, enabled ? 206 : 97);
+        }
+    }
+}
+
+static void wv_prompt_strip(const tod_world_view *wv, tod_canvas *c, const tod_game *g, int32_t hud_top)
+{
+    if (wv_any_modal(wv) ||
+        (wv->opt_state.prompts_mode != TOD_PROMPTS_ON &&
+         !(wv->opt_state.prompts_mode == TOD_PROMPTS_AUTO &&
+           (wv->prompt_state.connected_pads > 0 || g->coop_players > 1))))
+        return;
+    char line[96] = "Stick/DPad:Move  A:Attack  B:Use  Start:Menu";
+    if (g->coop_players > 1) {
+        size_t used = strlen(line);
+        for (int i = 0; i < g->coop_players && i < TOD_GAME_PARTY; ++i) {
+            const char *owner = i == 0 ? "KB" : wv->prompt_state.seat_owner[i] >= 0 ? "PAD" : "--";
+            used += (size_t)snprintf(line + used, sizeof line - used, "  P%d:%s", i + 1, owner);
+        }
+    }
+    const tod_font *f = &wv->font;
+    int32_t w = wv_fit_text(f, line, (c->w < 800 ? c->w : 800) - 24) + 16;
+    int32_t x = (c->w - w) / 2, y = hud_top - 22;
+    tod_canvas_fill_rect(c, x, y, w, 18, 12, 11, 10, 175);
+    wv_text_rgba(c, f, x + 8, y + (18 - f->glyph_h) / 2, line, 228, 220, 198);
+}
+
 static void wv_blit_fit_rgba(tod_canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, const tod_s8_image *img)
 {
     if (!c || !c->rgba || !img || !img->rgba || !img->width || !img->height || w <= 0 || h <= 0)
@@ -1537,7 +1756,10 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
         "Mouse Move/Attack | WASD/Arrows Move", "1-4 Hero | Space Attack",
         "H Health Potion | K Ki Potion", "G Pickup | U Stairs/Talk",
         "I Inventory | C Stats/Cube | P Portals | F1 Help", "F5 Save | F9 Load",
-        "[Alt/L] Loot Filter | [V] Vault | [X] Codex | [R] Reset"
+        "[Alt/L] Loot Filter | [V] Vault | [X] Codex | [R] Reset",
+        "O / Esc: Options & Save Slots",
+        "F11 / Shift+F11 / F12: Fullscreen / Display / Shot",
+        "Gamepad: Stick Move, A Attack, B Use, Start Menu"
     };
     static const char *const recipes[] = {
         "[1] 3 Components -> Radiant Core", "[2] Gear + Component -> Reforge",
@@ -1966,7 +2188,7 @@ static void wv_orig_map_render(const tod_world_view *wv, tod_canvas *c, const to
 
 static void wv_orig_hud_tooltip(const tod_world_view *wv, tod_canvas *c, const tod_game *g, int32_t ox, int32_t oy)
 {
-    bool show_q = wv->ui.btn_quest_notify[0].rgba && !wv->show_help && !wv->show_stash && !wv->show_cube && !wv->show_codex && !wv->show_portals;
+    bool show_q = wv_show_quest_button(wv);
     int32_t mx = wv->mouse_x, my = wv->mouse_y;
     bool q_tip = show_q && wv_hit_rect(mx, my, ox + 20, oy + 402, (int32_t)wv->ui.btn_quest_notify[0].width, (int32_t)wv->ui.btn_quest_notify[0].height);
 
@@ -2189,7 +2411,9 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
         wv_orig_map_render(wv, c, g, ox, oy);
     }
 
-    if (wv_orig_any_modal(wv)) {
+    if (wv->show_options) {
+        wv_options_render(wv, c);
+    } else if (wv_any_modal(wv)) {
         if (wv_orig_modal_ready(wv, c->w, c->h)) {
             wv_orig_modal_render(wv, c, g);
         } else {
@@ -2197,10 +2421,11 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
             modal_area.h = c->h > 120 ? c->h - 120 : c->h;
             wv_modal(wv, &modal_area, g);
         }
+    } else {
+        wv_prompt_strip(wv, c, g, oy + 480);
     }
 
-    if (wv->ui.btn_quest_notify[0].rgba && !wv->show_help && !wv->show_stash &&
-        !wv->show_cube && !wv->show_codex && !wv->show_portals) {
+    if (wv_show_quest_button(wv)) {
         bool q_hov = wv_hit_rect(wv->mouse_x, wv->mouse_y, ox + 20, oy + 402,
                                  (int32_t)wv->ui.btn_quest_notify[0].width,
                                  (int32_t)wv->ui.btn_quest_notify[0].height);
@@ -2209,7 +2434,8 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
                            false, 255, 255, 255);
     }
 
-    wv_orig_hud_tooltip(wv, c, g, ox, oy);
+    if (!wv->show_options)
+        wv_orig_hud_tooltip(wv, c, g, ox, oy);
 
     if (wv->mouse_x >= 0 && wv->mouse_y >= 0)
         tod_canvas_blit_s8(c, wv->mouse_x, wv->mouse_y, &wv->ui.cursor_game, false, 255, 255, 255);
@@ -2830,7 +3056,10 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                  h->weapon_min, h->weapon_max, h->armor_def);
         wv_text(&panel, font, 6, 58, line);
     }
-    if (wv->show_inv || wv->show_stats || wv->show_portals || wv->show_help ||
-        wv->show_stash || wv->show_cube || wv->show_codex)
+    if (wv->show_options)
+        wv_options_render(wv, canvas);
+    else if (wv_any_modal(wv))
         wv_modal(wv, &world, g);
+    else
+        wv_prompt_strip(wv, canvas, g, gh);
 }
