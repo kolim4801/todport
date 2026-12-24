@@ -44,8 +44,10 @@ Replace `DIR` with your game installation directory. The default destination is 
 
 ## Watch the Showcase
 
-- **[Full Deep Dive (Visual Parity Pass · 4-Player Co-op · Aklimovich v1.8 · Endgame)](https://youtu.be/2HJrt_1_Q-Y)**
-- **[9:16 Companion Short](https://youtube.com/shorts/BZviozkIb7Q)**
+- **[Full Deep Dive — Open Source, 1-Click Installers, CRT Mode & Offline Mods](https://youtu.be/8Ud3rssVknw)**
+- **[9:16 Companion Short — Open Source & 1-Click Installer](https://youtube.com/shorts/Lgrer-2uQ6w)**
+- **[Visual Parity Deep Dive (4-Player Co-op · Aklimovich v1.8 · Endgame)](https://youtu.be/2HJrt_1_Q-Y)**
+- **[9:16 Visual Parity Short](https://youtube.com/shorts/BZviozkIb7Q)**
 
 ## Lowest Native 2001 Resolution by Default (`800×600`)
 
@@ -161,10 +163,10 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 
 ## Quality Gates
 
-- `20/20` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
-- `20/20` ASan / LSan CTest passing (0 memory leaks).
+- `23/23` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
+- `23/23` ASan / UBSan / LSan CTest passing (0 memory leaks).
 - `./tools/check-clean.sh` clean repository check passing.
-- Review gate passed on commit `1e7f127977c9fabde171a9ee7644c3667fd5a510`.
+- Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0xd63cd22e8d4cedfb`, Aklimovich Easy `--smoke-play 600`: `0x04241323b09d6745`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
 
 ## Legal Notice
 
