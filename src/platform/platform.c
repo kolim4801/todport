@@ -350,6 +350,7 @@ static const struct {
   [TOD_KEY_U] = { TOD_KEY_U,       "u",       SDLK_u },
   [TOD_KEY_F1] = { TOD_KEY_F1,      "f1",      SDLK_F1 },
   [TOD_KEY_F5] = { TOD_KEY_F5,      "f5",      SDLK_F5 },
+  [TOD_KEY_F8] = { TOD_KEY_F8,      "f8",      SDLK_F8 },
   [TOD_KEY_F9] = { TOD_KEY_F9,      "f9",      SDLK_F9 },
   [TOD_KEY_F11] = { TOD_KEY_F11,     "f11",     SDLK_F11 },
   [TOD_KEY_F12] = { TOD_KEY_F12,     "f12",     SDLK_F12 },
@@ -619,7 +620,8 @@ static void translate(SDL_Event *e)
   case SDL_KEYUP:
     ev.type = TOD_EV_KEY;
     ev.down = e->type == SDL_KEYDOWN;
-    ev.code = (int16_t)key_from_sdl((int)e->key.keysym.sym);
+    ev.code = (int16_t)(e->key.keysym.scancode == SDL_SCANCODE_F8 ?
+                        TOD_KEY_F8 : key_from_sdl((int)e->key.keysym.sym));
     if (e->key.repeat)
       return; /* edges only — held state lives in the input layer */
     ev_push(&ev);

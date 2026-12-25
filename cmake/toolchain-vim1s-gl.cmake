@@ -36,6 +36,7 @@ set(TOD_VIM1S_WORK "${TOD_VIM1S_WORK}" CACHE PATH "L0-7 work dir")
 # libraries resolve from the pulled board sysroot.
 set(ENV{PKG_CONFIG_LIBDIR}
     ${TOD_VIM1S_WORK}/prefix-gl/lib/pkgconfig:${TOD_VIM1S_WORK}/sysroot-board/usr/lib/pkgconfig)
+set(ENV{PKG_CONFIG_PATH} "")
 
 set(CMAKE_FIND_ROOT_PATH ${TOD_MUSL_TC}/aarch64-linux-musl)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)

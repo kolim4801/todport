@@ -511,14 +511,16 @@ static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
         sum[c] /= 4;
         if (sum[c] > lum) lum = sum[c];
       }
-      unsigned excess = lum > 168 ? lum - 168 : 0;
-      unsigned strength = excess * excess * 95u / 7569u;
+      unsigned excess = lum > 112u ? lum - 112u : 0u;
+      unsigned strength = (excess * excess * 215u) / (143u * 143u);
+      if (strength > 255u) strength = 255u;
+      if (y >= bh - (int)((int64_t)bh * 120 / h)) strength /= 3u;
       uint8_t *dst = p->bloom_buf + ((size_t)y * (size_t)bw + (size_t)x) * 4u;
       for (int c = 0; c < 3; ++c) dst[c] = (uint8_t)(sum[c] * strength >> 8);
       dst[3] = 255;
     }
   }
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < 3; ++pass) {
     for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
       int lo = x > 0 ? x - 1 : x;
       int hi = x + 1 < bw ? x + 1 : x;

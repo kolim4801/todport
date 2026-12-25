@@ -351,6 +351,10 @@ static int check_options_view(void)
   };
 
   CHECK(tod_world_view_init(&wv, NULL) == 0);
+  tod_world_view_set_classic(&wv, true);
+  CHECK(wv.classic_mode);
+  tod_world_view_set_classic(&wv, false);
+  CHECK(!wv.classic_mode);
   wv.show_options = true;
   wv.opt_state.slots[4].occupied = true;
   for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; ++i) {

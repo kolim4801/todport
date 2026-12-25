@@ -245,6 +245,7 @@ typedef struct {
     uint64_t vfx_last_tick;
     uint32_t vfx_last_transitions;
     bool fx_disabled;
+    bool classic_mode;
     uint32_t cutaway_id[TOD_WV_MAX_CUTAWAY];
     uint8_t cutaway_alpha[TOD_WV_MAX_CUTAWAY], cutaway_seen[TOD_WV_MAX_CUTAWAY];
     size_t cutaway_count;
@@ -271,6 +272,7 @@ int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs);
 void tod_world_view_shutdown(tod_world_view *wv);
 void tod_world_view_capture_prev(tod_world_view *wv, const tod_game *g);
 void tod_world_view_set_interp(tod_world_view *wv, float alpha);
+void tod_world_view_set_classic(tod_world_view *wv, bool classic);
 void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_game *g);
 size_t tod_world_view_cache_bytes(const tod_world_view *wv);
 int tod_world_view_hud_hit_hero(const tod_game *g, int32_t canvas_w,

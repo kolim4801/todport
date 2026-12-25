@@ -2,7 +2,7 @@
 # throne-of-darkness port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(todport VERSION 0.5.0 LANGUAGES C)
+project(todport VERSION 0.6.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

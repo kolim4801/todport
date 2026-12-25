@@ -52,7 +52,7 @@ typedef struct {
   tod_display_mode display;
   tod_prompts_mode prompts_mode;
   int scale;
-  bool vsync, bloom;
+  bool vsync, bloom, enhanced;
   tod_difficulty difficulty;
   const char *patch3, *mod_dir, *start_level, *profile_dir;
   bool endgame, hardcore, skip_title;
@@ -87,6 +87,7 @@ static void usage(const char *argv0)
          "  --width N        override canvas width (320..4096, default 800)\n"
          "  --height N       override canvas height (240..4096, default 600)\n"
          "  --display MODE   playable display: sharp|linear|sharp2x|crt (default sharp2x)\n"
+         "  --classic        start with Classic (2001) graphics\n"
          "  --scale N        playable window scale, clamped to 1..8 (default 1)\n"
          "  --no-vsync       disable vsync for accelerated rendering\n"
          "  --no-bloom       disable bloom (Ctrl+F11 toggles it)\n"
@@ -124,6 +125,7 @@ static void apply_settings(const tod_settings *s, launch_opts *opts, uint32_t *t
   opts->scale = v < 1 ? 1 : (v > 8 ? 8 : (int)v);
   opts->vsync = tod_settings_get_long(s, "video.vsync", 1) != 0;
   opts->bloom = tod_settings_get_long(s, "video.bloom", 1) != 0;
+  opts->enhanced = tod_settings_get_long(s, "video.enhanced", 1) != 0;
   v = tod_settings_get_long(s, "audio.master", 80);
   opts->audio_master = v < 0 ? 0 : (v > 100 ? 100 : (int)v);
   v = tod_settings_get_long(s, "audio.music", 70);
@@ -554,12 +556,14 @@ static int play_init(play_session *p, const char *gamedir, const launch_opts *op
     return -1;
   tod_presenter_set_canvas(&p->pres, w, h);
   tod_presenter_set_display(&p->pres, opts->display);
-  tod_presenter_set_bloom(&p->pres, opts->bloom);
+  tod_presenter_set_bloom(&p->pres, opts->enhanced ? opts->bloom : false);
   tod_game_set_canvas_size(p->g, w, h);
   if (tod_canvas_init(&p->canvas, w, h))
     return -1;
   p->wv = calloc(1, sizeof *p->wv);
-  return p->wv ? tod_world_view_init(p->wv, p->vfs) : -1;
+  if (!p->wv || tod_world_view_init(p->wv, p->vfs)) return -1;
+  tod_world_view_set_classic(p->wv, !opts->enhanced);
+  return 0;
 }
 
 static int play_shutdown(play_session *p)
@@ -1320,10 +1324,17 @@ static int run_playable(const char *gamedir, launch_opts *opts,
       bool interact = EDGE(U) || EDGE(RETURN);
       bool left = (clicks & 1u) || (!EDGE(RETURN) && (mouse->pressed & ACTION(GAME_PRIMARY)));
       bool lalt = input.key_held[TOD_KEY_LALT] != 0;
+      if (EDGE(F8)) {
+        opts->enhanced = !opts->enhanced;
+        tod_world_view_set_classic(p.wv, !opts->enhanced);
+        tod_presenter_set_bloom(&p.pres, opts->enhanced ? opts->bloom : false);
+        persist_ini_setting(settings_path, "video", "enhanced", opts->enhanced ? "1" : "0");
+        tod_game_push_msg(g, opts->enhanced ? "Graphics: Enhanced" : "Graphics: Classic (2001)");
+      }
       if (EDGE(F11)) {
         if (SDL_GetModState() & KMOD_CTRL) {
-          opts->bloom = !tod_presenter_bloom(&p.pres);
-          tod_presenter_set_bloom(&p.pres, opts->bloom);
+          opts->bloom = !opts->bloom;
+          tod_presenter_set_bloom(&p.pres, opts->enhanced ? opts->bloom : false);
           persist_ini_setting(settings_path, "video", "bloom", opts->bloom ? "1" : "0");
           tod_game_push_msg(g, opts->bloom ? "Bloom: On" : "Bloom: Off");
         } else if (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]) {
@@ -2074,6 +2085,7 @@ int main(int argc, char **argv)
                       .audio_master = 80, .audio_music = 70, .audio_sfx = 90,
                       .audio_reverb = TOD_AUDIO_REVERB_MODE_AUTO};
   bool has_endgame_seed = false, no_vsync = false, no_bloom = false, continue_game = false;
+  bool classic_cli = false;
   launch_opts overrides = {.display = TOD_DISP_COUNT, .fullscreen = -1};
   bool has_difficulty_override = false;
   uint32_t tick_hz = TOD_TICK_HZ_PROVISIONAL;
@@ -2145,6 +2157,8 @@ int main(int argc, char **argv)
         tod_log(TOD_LOG_ERROR, "invalid display mode: %s", argv[i]);
         return 2;
       }
+    } else if (strcmp(argv[i], "--classic") == 0) {
+      classic_cli = true;
     } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
       overrides.scale = parse_clamped(argv[++i], 1, 8);
     } else if (strcmp(argv[i], "--no-vsync") == 0) {
@@ -2221,6 +2235,11 @@ int main(int argc, char **argv)
     opts.height = overrides.height;
   if (overrides.display != TOD_DISP_COUNT)
     opts.display = overrides.display;
+  if (classic_cli) {
+    /* Keep opts.bloom intact; lines 559/1330 suppress bloom while !opts.enhanced. */
+    opts.enhanced = false;
+    if (overrides.display == TOD_DISP_COUNT) opts.display = TOD_DISP_SHARP;
+  }
   if (overrides.scale)
     opts.scale = overrides.scale;
   if (overrides.fullscreen >= 0)

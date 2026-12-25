@@ -36,6 +36,7 @@ set(TOD_SDL2_STATIC_PREFIX "${TOD_SDL2_STATIC_PREFIX}" CACHE PATH "static SDL2 p
 # Resolve SDL2 through pkg-config against the static prefix only — never the
 # host's x86_64 sdl2.pc. (The tod top-level CMake falls back to pkg-config.)
 set(ENV{PKG_CONFIG_LIBDIR} ${TOD_SDL2_STATIC_PREFIX}/lib/pkgconfig)
+set(ENV{PKG_CONFIG_PATH} "")
 
 set(CMAKE_FIND_ROOT_PATH ${TOD_MUSL_TC}/aarch64-linux-musl)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)

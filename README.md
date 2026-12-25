@@ -5,7 +5,7 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 ## Features
 
 - Original visual and gameplay parity work, with an 800×600 default and `sharp`, `linear`, `sharp2x`, and `crt` display modes.
-- 60 FPS rendering with sub-tick motion interpolation over the deterministic 30 Hz simulation, colored spell and status point lights, per-zone ambient mood tinting, a 512-particle elemental and ambient VFX pool, grounded contact shadows, smooth cutaway wall fades (`255 ↔ 132`), and GPU selective bloom.
+- 60 FPS rendering with sub-tick motion interpolation over the deterministic 30 Hz simulation and a live `F8` Classic (2001) ↔ Enhanced Visual Remaster toggle (`--classic`, `video.enhanced=1`). Enhanced visuals include per-zone chiaroscuro lighting, a filmic S-curve LUT, volumetric torch and spell glow halos, soft-sprite glowing particle orbs and living lantern embers, 3-layer glowing lightning bolts, atmospheric zone motes, stronger AO contact shadows, and 3-pass HUD-aware GPU bloom.
 - Built-in pure-C11 Bink 1 (`BIKb`–`BIKi`) video and RDFT/DCT audio decoding, without an external `ffmpeg` dependency.
 - Shared-screen local co-op for up to four players, controller support, on-screen gamepad and co-op prompts, and touch for menus.
 - Five-element magic, 16 spells, seven-samurai roster, town services, companion tactics, and 12 strategic quests.
@@ -39,7 +39,7 @@ For a noninteractive command-line installation:
 sh todport-*-linux-x86_64-all-mods.run --cli --auto --yes --game DIR
 ```
 
-Replace `DIR` with your game installation directory. The default destination is `~/.local/share/todport`; launch the installed game with `~/.local/share/todport/todport.sh`. F11 toggles fullscreen, Shift+F11 cycles display modes, and F12 saves a screenshot.
+Replace `DIR` with your game installation directory. The default destination is `~/.local/share/todport`; launch the installed game with `~/.local/share/todport/todport.sh`. F8 toggles visuals, F11 toggles fullscreen, Shift+F11 cycles display modes, and F12 saves a screenshot.
 
 **Windows:** Run the NSIS installer. Its wizard automatically detects the GOG folder and lets you choose display mode, difficulty, fullscreen, and co-op. It plays the GOG folder in place and never modifies it. For silent installation, use `/S` with `/GOGDIR=`, `/DISPLAY=`, `/DIFFICULTY=`, `/FULLSCREEN=`, and `/COOP=` as needed. Alternatively, extract a portable ZIP.
 
@@ -47,6 +47,8 @@ Replace `DIR` with your game installation directory. The default destination is 
 
 ## Watch the Showcase
 
+- **[Night & Day Visual Remaster Deep Dive (4 Zones · Classic 2001 vs Enhanced · F8 Toggle)](https://youtu.be/NCycxBV6ELs)**
+- **[9:16 Visual Remaster Short (4 Zones Side-by-Side)](https://youtube.com/shorts/RbUjDt57O5Q)**
 - **[Full Deep Dive — Open Source, 1-Click Installers, CRT Mode & Offline Mods](https://youtu.be/8Ud3rssVknw)**
 - **[9:16 Companion Short — Open Source & 1-Click Installer](https://youtube.com/shorts/Lgrer-2uQ6w)**
 - **[Visual Parity Deep Dive (4-Player Co-op · Aklimovich v1.8 · Endgame)](https://youtu.be/2HJrt_1_Q-Y)**
@@ -146,6 +148,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | **`P`** | Toggle **Waystone / Gate Portals** modal |
 | **`F5` / `F9`** | Quick Save (`F5`) · Vault checkpoint commit (`F9`) |
 | **`F1` / `O` / `Esc`** | Toggle Help (`F1`) · Open Options (`O` / `Esc`); `Esc` also closes open modals |
+| **`F8`** | Toggle Enhanced ↔ Classic 2001 visuals live |
 | **`Ctrl+F11`** | Toggle GPU bloom live |
 
 ## CLI Launch Options (`todport`)
@@ -158,6 +161,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | `--import-orig-save PATH` | Read-only import of an original `.sav` into native `.todsav`, then exit |
 | `--mute` | Mute audio |
 | `--no-audio` | Disable audio output |
+| `--classic` | Start in authentic 2001 Classic visuals; set `video.enhanced=1` in `settings.ini` for Enhanced visuals |
 | `--no-bloom` | Disable GPU bloom |
 | `--bench-fps N` | Benchmark N uncapped rendered frames |
 | `--width N`, `--height N` | Window size (`320..4096`, default **`800×600`**) |
@@ -228,7 +232,7 @@ paths resolve against the settings file's directory.
 | `game.profile_dir` | unset | Endgame profile directory; required for hardcore |
 | `game.start_level` | `Citadel1_Shrine` | Starting level name |
 
-F11 toggles fullscreen, Shift+F11 cycles display modes, Ctrl+F11 toggles GPU bloom, and F12 saves a
+F8 toggles visuals, F11 toggles fullscreen, Shift+F11 cycles display modes, Ctrl+F11 toggles GPU bloom, and F12 saves a
 screenshot. Use `--continue` to resume the autosave when present; `--load`
 takes precedence.
 
