@@ -96,6 +96,10 @@ typedef struct {
   void *scan_tex, *vig_tex;
   int ovl_w, ovl_h;
   bool stream_linear, sharp_readback;
+  bool bloom;
+  void *bloom_tex;
+  int bloom_w, bloom_h;
+  uint8_t *bloom_buf, *bloom_tmp;
 } tod_presenter;
 
 const char *tod_rdrv_name(tod_rdrv drv);
@@ -112,6 +116,8 @@ int tod_presenter_init(tod_presenter *p, const tod_window *w, tod_rdrv drv);
 void tod_presenter_shutdown(tod_presenter *p);
 tod_rdrv tod_presenter_active(const tod_presenter *p);
 void tod_presenter_set_display(tod_presenter *p, tod_display_mode mode);
+void tod_presenter_set_bloom(tod_presenter *p, bool enabled);
+bool tod_presenter_bloom(const tod_presenter *p);
 tod_display_mode tod_presenter_display(const tod_presenter *p);
 void tod_presenter_set_canvas(tod_presenter *p, int w, int h);
 

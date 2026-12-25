@@ -3,10 +3,37 @@
 #include "render/render.h"
 #include "vfs/vfs_hash.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(TOD_HAVE_PTHREAD)
+#include <pthread.h>
+#endif
+
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(__BIG_ENDIAN__)
+#include <arm_neon.h>
+#endif
+
+static size_t wv_frame_hash_slot(uint64_t key)
+{
+    return (size_t)((key ^ (key >> 17) ^ (key >> 33)) * UINT64_C(11400714819323198485)) & (TOD_WV_FRAME_HASH_CAP - 1u);
+}
+
+static void wv_frame_hash_rebuild(tod_world_view *wv)
+{
+    for (size_t i = 0; i < TOD_WV_FRAME_HASH_CAP; ++i)
+        wv->frame_hash[i] = -1;
+    for (size_t i = 0; i < TOD_WV_FRAME_CACHE_SLOTS; ++i) {
+        if (!wv->frames[i].used) continue;
+        size_t pos = wv_frame_hash_slot(wv->frames[i].key);
+        while (wv->frame_hash[pos] >= 0)
+            pos = (pos + 1u) & (TOD_WV_FRAME_HASH_CAP - 1u);
+        wv->frame_hash[pos] = (int16_t)i;
+    }
+}
 
 static bool wv_load_s8_img(const tod_vfs *vfs, const char *s8_path,
                            const char *pal_path, uint16_t frame, tod_s8_image *dst)
@@ -245,12 +272,18 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
 
 static void wv_reset_level(tod_world_view *wv)
 {
+    wv->bg_valid = false;
+    memset(wv->particles, 0, sizeof wv->particles);
+    wv->cutaway_count = 0;
+    wv->vfx_last_tick = UINT64_MAX;
+    wv->interp_valid = false;
     for (size_t i = 0; i < wv->rex_count; ++i)
         tod_world_rex_free(&wv->rexes[i].rex);
     for (size_t i = 0; i < TOD_WV_FRAME_CACHE_SLOTS; ++i)
         tod_s8_image_free(&wv->frames[i].img);
     memset(wv->rexes, 0, sizeof wv->rexes);
     memset(wv->frames, 0, sizeof wv->frames);
+    wv_frame_hash_rebuild(wv);
     wv->rex_count = wv->rex_bytes = wv->frame_bytes = 0;
     for (size_t i = 0; i < TOD_WORLD_MAX_LEX_RES; ++i)
         wv->lex_res_rex[i] = wv->lex_res_entry[i] = UINT16_MAX;
@@ -270,6 +303,7 @@ int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs)
     if (!wv)
         return -1;
     memset(wv, 0, sizeof *wv);
+    wv->interp_alpha = 1.0f;
     wv->vfs = vfs;
     wv->mouse_x = -1;
     wv->mouse_y = -1;
@@ -305,6 +339,8 @@ int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs)
     return 0;
 }
 
+static void wv_light_pool_destroy(void *ptr);
+
 void tod_world_view_shutdown(tod_world_view *wv)
 {
     if (!wv)
@@ -316,7 +352,94 @@ void tod_world_view_shutdown(tod_world_view *wv)
     tod_font_free(&wv->compact_font);
     tod_font_free(&wv->ui_font);
     tod_font_free(&wv->font);
+    wv_light_pool_destroy(wv->light_pool);
+    free(wv->light_grid);
+    tod_canvas_free(&wv->bg_cache);
+    free(wv->draw_queue);
     memset(wv, 0, sizeof *wv);
+}
+
+static uint64_t wv_identity_tag(const char *id, size_t id_cap,
+                                const char *name, size_t name_cap,
+                                bool hostile, bool alive)
+{
+    uint8_t data[130];
+    size_t n = 0;
+    for (size_t i = 0; i < id_cap && id[i]; ++i)
+        data[n++] = (uint8_t)id[i];
+    data[n++] = 0;
+    for (size_t i = 0; i < name_cap && name[i]; ++i)
+        data[n++] = (uint8_t)name[i];
+    data[n++] = (uint8_t)((hostile ? 1u : 0u) | (alive ? 2u : 0u));
+    return tod_fnv1a64(data, n);
+}
+
+static uint64_t wv_hero_tag(const tod_game_hero *hero)
+{
+    return wv_identity_tag(hero->id, sizeof hero->id, hero->display_name,
+                           sizeof hero->display_name, false, hero->alive);
+}
+
+static uint64_t wv_actor_tag(const tod_game_actor *actor)
+{
+    return wv_identity_tag(actor->id, sizeof actor->id, actor->display_name,
+                           sizeof actor->display_name, actor->hostile, actor->alive);
+}
+
+static uint64_t wv_proj_tag(const tod_game_proj *p)
+{
+    tod_hasher h;
+    tod_hasher_init(&h);
+    tod_hasher_u8(&h, p->from_party ? 1u : 0u);
+    tod_hasher_u8(&h, p->owner_hero);
+    tod_hasher_u8(&h, p->element);
+    tod_hasher_u64(&h, (uint64_t)p->vx);
+    tod_hasher_u64(&h, (uint64_t)p->vy);
+    return tod_hasher_digest(&h);
+}
+
+void tod_world_view_capture_prev(tod_world_view *wv, const tod_game *g)
+{
+    if (!wv || !g) return;
+    wv->prev_cam_x = (int32_t)g->cam_x; wv->prev_cam_y = (int32_t)g->cam_y;
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
+        wv->prev_hero_x[i] = g->party[i].x; wv->prev_hero_y[i] = g->party[i].y;
+        wv->prev_hero_tag[i] = wv_hero_tag(&g->party[i]);
+    }
+    wv->prev_actor_count = g->actor_count;
+    for (size_t i = 0; i < TOD_GAME_MAX_ACTORS; ++i) {
+        wv->prev_actor_x[i] = g->actors[i].x; wv->prev_actor_y[i] = g->actors[i].y;
+        wv->prev_actor_active[i] = g->actors[i].active ? 1u : 0u;
+        wv->prev_actor_tag[i] = wv_actor_tag(&g->actors[i]);
+    }
+    for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
+        wv->prev_proj_x[i] = g->projs[i].x; wv->prev_proj_y[i] = g->projs[i].y;
+        wv->prev_proj_active[i] = g->projs[i].active;
+        wv->prev_proj_ttl[i] = g->projs[i].ttl;
+        wv->prev_proj_tag[i] = wv_proj_tag(&g->projs[i]);
+    }
+    wv->interp_transitions = g->transitions;
+    wv->interp_valid = true;
+}
+
+void tod_world_view_set_interp(tod_world_view *wv, float alpha)
+{
+    if (wv) wv->interp_alpha = !(alpha >= 0.0f) ? 0.0f : alpha > 1.0f ? 1.0f : alpha;
+}
+
+static int64_t wv_lerp_i64(int64_t prev, int64_t cur, float alpha)
+{
+    /* Compare before subtracting to avoid signed overflow at extreme coordinates. */
+    if ((cur > prev && (uint64_t)cur - (uint64_t)prev > 256u * 65536u) ||
+        (prev > cur && (uint64_t)prev - (uint64_t)cur > 256u * 65536u)) return cur;
+    return prev + (int64_t)((double)(cur - prev) * (double)alpha);
+}
+
+static int32_t wv_lerp_i32(int32_t prev, int32_t cur, float alpha)
+{
+    int64_t diff = (int64_t)cur - prev;
+    if (diff > 256 || diff < -256) return cur;
+    return prev + (int32_t)((double)diff * (double)alpha);
 }
 
 size_t tod_world_view_cache_bytes(const tod_world_view *wv)
@@ -463,12 +586,14 @@ static const tod_world_rex_entry *wv_resource(tod_world_view *wv,
 
 static const tod_s8_image *wv_cached_frame(tod_world_view *wv, uint64_t key)
 {
-    for (size_t i = 0; i < TOD_WV_FRAME_CACHE_SLOTS; ++i) {
-        tod_wv_frame_slot *slot = &wv->frames[i];
+    size_t pos = wv_frame_hash_slot(key);
+    while (wv->frame_hash[pos] >= 0) {
+        tod_wv_frame_slot *slot = &wv->frames[wv->frame_hash[pos]];
         if (slot->used && slot->key == key) {
             slot->last_use = ++wv->use_seq;
             return &slot->img;
         }
+        pos = (pos + 1u) & (TOD_WV_FRAME_HASH_CAP - 1u);
     }
     return NULL;
 }
@@ -495,6 +620,7 @@ static const tod_s8_image *wv_decode_frame(tod_world_view *wv, uint64_t key,
         if (free_slot && img.rgba_size <= TOD_WV_FRAME_BUDGET_BYTES - wv->frame_bytes) {
             *free_slot = (tod_wv_frame_slot){true, key, img, img.rgba_size, ++wv->use_seq};
             wv->frame_bytes += img.rgba_size;
+            wv_frame_hash_rebuild(wv);
             return &free_slot->img;
         }
         wv->frame_bytes -= oldest->bytes;
@@ -549,6 +675,7 @@ static tod_wv_char_entry *wv_char(tod_world_view *wv, const char *id)
             slot->used = false;
         }
     }
+    wv_frame_hash_rebuild(wv);
     wv_free_char(entry);
     strcpy(entry->id, id);
     entry->used = true;
@@ -595,27 +722,33 @@ static bool wv_get_char_frame(tod_world_view *wv, const char *char_id,
 
     for (unsigned action = (unsigned)anim < 5 ? (unsigned)anim : 0;; action = 0) {
         const tod_char_anim_slot *slot = tod_char_anim_find_slot(&entry->spec, actions[action]);
-        if (entry->clips[action] &&
-            (entry->clip_armor[action] != armor_tier || entry->clip_weapon[action] != weapon_slot)) {
+        if (entry->clip_armor[action] != armor_tier || entry->clip_weapon[action] != weapon_slot) {
             tod_s8_free(entry->clips[action]);
             entry->clips[action] = NULL;
+            entry->clip_state[action] = 0;
             entry->has_clip_pal[action] = false;
         }
         tod_s8 *s8 = entry->clips[action];
         tod_s8_palette pal;
         const tod_s8_palette *palette = entry->has_pal ? &entry->pal : NULL;
         char path[256];
-        if (!s8 && slot && tod_char_anim_resolve_s8_vfs(wv->vfs, &entry->spec,
+        if (entry->clip_state[action] == 0) {
+            entry->clip_armor[action] = armor_tier;
+            entry->clip_weapon[action] = weapon_slot;
+            entry->clip_state[action] = 2;
+        if (slot && tod_char_anim_resolve_s8_vfs(wv->vfs, &entry->spec,
                 actions[action], armor_tier, weapon_slot, path, sizeof path) == TOD_S8_ANIM_OK &&
             tod_s8_load_vfs(wv->vfs, path, &s8) == TOD_S8_OK) {
             bool has_pal = slot->palette[0] &&
                 tod_char_anim_resolve_palette_vfs(wv->vfs, slot->palette, &pal) == TOD_S8_ANIM_OK;
             entry->clips[action] = s8;
+            entry->clip_state[action] = 1;
             entry->clip_armor[action] = armor_tier;
             entry->clip_weapon[action] = weapon_slot;
             entry->has_clip_pal[action] = has_pal;
             if (has_pal)
                 entry->clip_pals[action] = pal;
+        }
         }
         if (s8) {
             if (entry->has_clip_pal[action])
@@ -2680,31 +2813,369 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
         tod_canvas_blit_s8(c, wv->mouse_x, wv->mouse_y, &wv->ui.cursor_game, false, 255, 255, 255);
 }
 
-static uint32_t wv_isqrt64(uint64_t n)
+static bool wv_contains(const char *s, const char *needle)
 {
-    if (n == 0) return 0;
-    uint64_t x = n, next = (x + 1) / 2;
-    while (next < x) {
-        x = next;
-        next = (x + n / x) / 2;
+    for (; *s; ++s) {
+        const char *a = s, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+        if (!*b) return true;
     }
-    return (uint32_t)x;
+    return false;
 }
 
-static void wv_apply_lighting(tod_canvas *world, const tod_game *g, int32_t cam_x, int32_t cam_y)
+static int wv_zone(const char *s)
+{
+    if (wv_contains(s, "cave") || wv_contains(s, "crypt") || wv_contains(s, "mine") || wv_contains(s, "dungeon")) return 1;
+    if (wv_contains(s, "dark") || wv_contains(s, "nether") || wv_contains(s, "throne")) return 2;
+    if (wv_contains(s, "wilder") || wv_contains(s, "outside") || wv_contains(s, "village") || wv_contains(s, "forest")) return 3;
+    return 0;
+}
+
+static void wv_add_light(uint16_t *grid, int32_t grid_w, int32_t grid_h, int32_t gw, int32_t gh,
+                         int32_t lx, int32_t ly, int32_t rx, int32_t ry,
+                         int32_t lr, int32_t lg, int32_t lb, uint32_t flick_pct)
+{
+    static const uint8_t roots[256] = {
+        0, 16, 22, 27, 32, 35, 39, 42, 45, 48, 50, 53, 55, 57, 59, 61,
+        64, 65, 67, 69, 71, 73, 75, 76, 78, 80, 81, 83, 84, 86, 87, 89,
+        90, 91, 93, 94, 96, 97, 98, 99, 101, 102, 103, 104, 106, 107, 108, 109,
+        110, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,
+        128, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
+        143, 144, 144, 145, 146, 147, 148, 149, 150, 150, 151, 152, 153, 154, 155, 155,
+        156, 157, 158, 159, 160, 160, 161, 162, 163, 163, 164, 165, 166, 167, 167, 168,
+        169, 170, 170, 171, 172, 173, 173, 174, 175, 176, 176, 177, 178, 178, 179, 180,
+        181, 181, 182, 183, 183, 184, 185, 185, 186, 187, 187, 188, 189, 189, 190, 191,
+        192, 192, 193, 193, 194, 195, 195, 196, 197, 197, 198, 199, 199, 200, 201, 201,
+        202, 203, 203, 204, 204, 205, 206, 206, 207, 208, 208, 209, 209, 210, 211, 211,
+        212, 212, 213, 214, 214, 215, 215, 216, 217, 217, 218, 218, 219, 219, 220, 221,
+        221, 222, 222, 223, 224, 224, 225, 225, 226, 226, 227, 227, 228, 229, 229, 230,
+        230, 231, 231, 232, 232, 233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238,
+        239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 247,
+        247, 248, 248, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254, 255,
+    };
+    if (lx + rx < 0 || lx - rx > gw || ly + ry < 0 || ly - ry > gh) return;
+    int32_t gx0 = (lx - rx) / 16; if (gx0 < 0) gx0 = 0;
+    int32_t gx1 = (lx + rx + 15) / 16; if (gx1 >= grid_w) gx1 = grid_w - 1;
+    int32_t gy0 = (ly - ry) / 16; if (gy0 < 0) gy0 = 0;
+    int32_t gy1 = (ly + ry + 15) / 16; if (gy1 >= grid_h) gy1 = grid_h - 1;
+    for (int32_t y = gy0; y <= gy1; ++y) for (int32_t x = gx0; x <= gx1; ++x) {
+        int64_t u = ((int64_t)x * 16 - lx) * 256 / rx, v = ((int64_t)y * 16 - ly) * 256 / ry;
+        uint64_t d2 = (uint64_t)(u*u + v*v);
+        if (d2 >= 65536) continue;
+        uint32_t root = roots[d2 >> 8];
+        while ((root + 1u) * (root + 1u) <= d2) ++root;
+        uint32_t t = 256u - root, w = ((t*t >> 8) * flick_pct) / 100u;
+        uint16_t *c = grid + ((size_t)y * (size_t)grid_w + (size_t)x) * 3u;
+        int32_t col[3] = {lr, lg, lb};
+        for (int k = 0; k < 3; ++k) { uint32_t n = c[k] + ((uint32_t)col[k] * w >> 8); c[k] = (uint16_t)(n > 285 ? 285 : n); }
+    }
+}
+
+static void wv_status_light(uint16_t *grid, int32_t grid_w, int32_t grid_h, int32_t gw, int32_t gh,
+                            int32_t x, int32_t y, const tod_status_effects *s)
+{
+    if (s->burn_ticks) wv_add_light(grid,grid_w,grid_h,gw,gh,x,y,110,82,200,95,25,100);
+    if (s->shield_ticks) wv_add_light(grid,grid_w,grid_h,gw,gh,x,y,110,82,60,175,200,100);
+    if (s->reflect_ticks) wv_add_light(grid,grid_w,grid_h,gw,gh,x,y,110,82,200,165,55,100);
+}
+
+static uint32_t wv_vfx_rand(tod_world_view *wv)
+{
+    wv->vfx_rng = wv->vfx_rng * 1664525u + 1013904223u;
+    return wv->vfx_rng;
+}
+
+static void wv_spawn(tod_world_view *wv, float x, float y, uint8_t r, uint8_t g, uint8_t b, uint8_t size, uint8_t life, float vy)
+{
+    for (size_t i = 0; i < TOD_WV_MAX_PARTICLES; ++i) if (!wv->particles[i].life) {
+        tod_wv_particle *p = &wv->particles[i];
+        p->x = x + (float)((int)(wv_vfx_rand(wv) % 13u) - 6); p->y = y;
+        p->vx = (float)((int)(wv_vfx_rand(wv) % 9u) - 4) * 0.12f;
+        p->vy = vy; p->r = r; p->g = g; p->b = b; p->size = size; p->life = p->max_life = life;
+        break;
+    }
+}
+
+static void wv_status_fx(tod_world_view *wv, int64_t x, int64_t y, const tod_status_effects *s, tod_actor_anim anim, uint64_t tick)
+{
+    float fx = (float)(x / 65536), fy = (float)(y / 65536) - 20.0f;
+    if (!(tick & 1u)) {
+        if (s->burn_ticks) wv_spawn(wv,fx,fy,220,85,20,3,18,-0.8f);
+        if (s->freeze_ticks) wv_spawn(wv,fx,fy,85,180,220,3,20,0.5f);
+        if (s->shield_ticks) wv_spawn(wv,fx,fy,60,180,190,3,18,-0.3f);
+    }
+    if (anim == TOD_ANIM_HIT) wv_spawn(wv,fx,fy,255,190,90,3,8,-0.6f);
+}
+
+static void wv_update_fx(tod_world_view *wv, const tod_game *g, int32_t cam_x, int32_t cam_y, int32_t width, int32_t height)
+{
+    if (wv->fx_disabled) return;
+    if (wv->vfx_last_transitions != g->transitions) {
+        memset(wv->particles, 0, sizeof wv->particles);
+        wv->vfx_last_transitions = g->transitions; wv->vfx_last_tick = UINT64_MAX;
+    }
+    if (wv->vfx_last_tick == g->tick) return;
+    uint64_t dt = (g->tick > wv->vfx_last_tick) ? (g->tick - wv->vfx_last_tick) : 0;
+    if (g->tick < wv->vfx_last_tick || dt > 60) {
+        memset(wv->particles, 0, sizeof wv->particles);
+        dt = 1;
+    }
+    wv->vfx_last_tick = g->tick;
+    for (size_t i = 0; i < TOD_WV_MAX_PARTICLES; ++i) {
+        tod_wv_particle *p = &wv->particles[i];
+        if (!p->life) continue;
+        if (p->life <= (uint8_t)dt) p->life = 0;
+        else {
+            p->x += p->vx * (float)dt;
+            p->y += p->vy * (float)dt;
+            p->life = (uint8_t)(p->life - (uint8_t)dt);
+        }
+    }
+    static const uint8_t colors[6][3] = {{230,140,50},{255,110,25},{90,200,255},{200,150,60},{135,180,255},{175,65,220}};
+    for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
+        const tod_game_proj *p = &g->projs[i];
+        if (!p->active || p->element == TOD_ELEM_PHYSICAL || p->element >= TOD_ELEM_COUNT) continue;
+        const uint8_t *c = colors[p->element];
+        int count = 2 + (int)(wv_vfx_rand(wv) & 1u);
+        for (int n = 0; n < count; ++n)
+            wv_spawn(wv,(float)(p->x/65536),(float)(p->y/65536),c[0],c[1],c[2],3,14,p->element == TOD_ELEM_WATER ? 0.5f : -0.5f);
+    }
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) if (g->party[i].alive)
+        wv_status_fx(wv,g->party[i].x,g->party[i].y,&g->party[i].status,g->party[i].anim,g->tick);
+    for (size_t i = 0; i < g->actor_count; ++i) if (g->actors[i].active && g->actors[i].alive)
+        wv_status_fx(wv,g->actors[i].x,g->actors[i].y,&g->actors[i].status,g->actors[i].anim,g->tick);
+    /* Ambient particles have size 1, which also provides a cheap population cap. */
+    size_t ambient = 0;
+    for (size_t i = 0; i < TOD_WV_MAX_PARTICLES; ++i) if (wv->particles[i].life && wv->particles[i].size == 1) ++ambient;
+    int zone = wv_zone(g->level_name);
+    if (ambient < 45 && width > 0 && height > 0) {
+        static const uint8_t c[4][3] = {{125,90,45},{80,110,140},{130,60,90},{150,135,55}};
+        int32_t x = cam_x + (int32_t)(wv_vfx_rand(wv) % (uint32_t)width);
+        int32_t y = cam_y + (int32_t)(wv_vfx_rand(wv) % (uint32_t)height);
+        wv_spawn(wv,(float)x,(float)y,c[zone][0],c[zone][1],c[zone][2],1,40,-0.15f);
+    }
+}
+
+static void wv_add_pixel(tod_canvas *c, int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b, unsigned shift)
+{
+    if (x < 0 || y < 0 || x >= c->w || y >= c->h) return;
+    uint8_t *p = c->rgba + (size_t)y * c->stride + (size_t)x * 4u;
+    unsigned v[3] = {r >> shift, g >> shift, b >> shift};
+    for (int k = 0; k < 3; ++k) { unsigned n = p[k] + v[k]; p[k] = (uint8_t)(n > 255 ? 255 : n); }
+}
+
+static void wv_draw_fx(tod_world_view *wv, tod_canvas *c, int32_t cam_x, int32_t cam_y)
+{
+    if (wv->fx_disabled) return;
+    for (size_t i = 0; i < TOD_WV_MAX_PARTICLES; ++i) {
+        const tod_wv_particle *p = &wv->particles[i]; if (!p->life) continue;
+        int32_t x = (int32_t)p->x - cam_x, y = (int32_t)p->y - cam_y;
+        int radius = p->size >= 5 ? 2 : p->size >= 3 ? 1 : 0;
+        for (int dy = -radius; dy <= radius; ++dy) for (int dx = -radius; dx <= radius; ++dx)
+            wv_add_pixel(c,x+dx,y+dy,p->r,p->g,p->b,(unsigned)(dx || dy ? 2 : 1));
+    }
+}
+
+static void wv_contact_shadow(tod_canvas *c, int32_t x, int32_t y)
+{
+    static const uint8_t widths[11] = {3,7,10,11,12,13,12,11,10,7,3};
+    for (int i = 0; i < 11; ++i) {
+        int w = widths[i];
+        tod_canvas_fill_rect(c,x-w,y+1+i-5,w*2+1,1,0,0,0,48);
+        if (w > 3) tod_canvas_fill_rect(c,x-w+3,y+1+i-5,(w-3)*2+1,1,0,0,0,48);
+    }
+}
+
+static void wv_apply_lighting_rows(tod_canvas *world, const uint16_t *grid, int32_t grid_w, int32_t y0, int32_t y1)
+{
+    int32_t gw = world->w;
+    for (int32_t y = y0; y < y1; ++y) {
+        int32_t gy = y >> 4;
+        uint32_t fy = (uint32_t)(y & 15), ify = 16u - fy;
+        uint8_t *row = world->rgba + (size_t)y * world->stride;
+        const uint16_t *g0 = grid + (size_t)gy * (size_t)grid_w * 3u;
+        const uint16_t *g1 = g0 + (size_t)grid_w * 3u;
+        for (int32_t gx = 0; gx < grid_w - 1; ++gx) {
+            int32_t x = gx * 16, end = x + 16 < gw ? x + 16 : gw;
+            const uint16_t *c00 = g0 + (size_t)gx * 3u;
+            const uint16_t *c10 = c00 + 3;
+            const uint16_t *c01 = g1 + (size_t)gx * 3u;
+            const uint16_t *c11 = c01 + 3;
+            int32_t l0[3], l1[3], cur[3], step[3];
+            for (int k = 0; k < 3; ++k) {
+                l0[k] = (int32_t)(c00[k] * ify + c01[k] * fy);
+                l1[k] = (int32_t)(c10[k] * ify + c11[k] * fy);
+                cur[k] = l0[k] << 4; step[k] = l1[k] - l0[k];
+            }
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(__BIG_ENDIAN__)
+            if (end - x == 16) {
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    const int32x4_t ramp0 = {0, 1, 2, 3}, ramp1 = {4, 5, 6, 7};
+                    uint8_t *px = row + (size_t)x * 4u;
+                    uint8x8x4_t rgba = vld4_u8(px);
+                    for (int k = 0; k < 3; ++k) {
+                        uint16x8_t pixels = vmovl_u8(rgba.val[k]);
+                        int32x4_t v0 = vmlaq_s32(vdupq_n_s32(cur[k]), ramp0, vdupq_n_s32(step[k]));
+                        int32x4_t v1 = vmlaq_s32(vdupq_n_s32(cur[k]), ramp1, vdupq_n_s32(step[k]));
+                        uint16x8_t factor = vcombine_u16(vshrn_n_u32(vreinterpretq_u32_s32(v0), 8),
+                                                          vshrn_n_u32(vreinterpretq_u32_s32(v1), 8));
+                        if (l0[k] <= 255 * 16 && l1[k] <= 255 * 16) {
+                            rgba.val[k] = vshrn_n_u16(vmulq_u16(pixels, factor), 8);
+                        } else {
+                            uint16x4_t lo = vshrn_n_u32(vmull_u16(vget_low_u16(pixels), vget_low_u16(factor)), 8);
+                            uint16x4_t hi = vshrn_n_u32(vmull_u16(vget_high_u16(pixels), vget_high_u16(factor)), 8);
+                            rgba.val[k] = vqmovn_u16(vcombine_u16(lo, hi));
+                        }
+                        cur[k] += 8 * step[k];
+                    }
+                    vst4_u8(px, rgba);
+                    x += 8;
+                }
+            }
+#endif
+            for (; x < end; ++x) {
+            uint8_t *px = row + (size_t)x * 4u;
+            uint32_t mr = (uint32_t)(cur[0] >> 8), mg = (uint32_t)(cur[1] >> 8), mb = (uint32_t)(cur[2] >> 8);
+            uint32_t nr = ((uint32_t)px[0] * mr) >> 8; px[0] = nr > 255u ? 255u : (uint8_t)nr;
+            uint32_t ng = ((uint32_t)px[1] * mg) >> 8; px[1] = ng > 255u ? 255u : (uint8_t)ng;
+            uint32_t nb = ((uint32_t)px[2] * mb) >> 8; px[2] = nb > 255u ? 255u : (uint8_t)nb;
+            cur[0] += step[0]; cur[1] += step[1]; cur[2] += step[2];
+            }
+        }
+    }
+}
+
+#if defined(TOD_HAVE_PTHREAD)
+typedef struct wv_light_pool wv_light_pool;
+typedef struct { wv_light_pool *pool; int index; } wv_light_worker;
+struct wv_light_pool {
+    pthread_mutex_t mutex;
+    pthread_cond_t job, finished;
+    pthread_t threads[3];
+    wv_light_worker workers[3];
+    unsigned generation, done;
+    bool stop;
+    tod_canvas *world;
+    const uint16_t *grid;
+    int32_t grid_w;
+};
+
+static void *wv_light_worker_main(void *arg)
+{
+    wv_light_worker *worker = arg;
+    wv_light_pool *pool = worker->pool;
+    unsigned seen = 0;
+    pthread_mutex_lock(&pool->mutex);
+    for (;;) {
+        while (!pool->stop && seen == pool->generation)
+            pthread_cond_wait(&pool->job, &pool->mutex);
+        if (pool->stop) break;
+        seen = pool->generation;
+        tod_canvas *world = pool->world;
+        const uint16_t *grid = pool->grid;
+        int32_t grid_w = pool->grid_w;
+        int32_t y0 = (int32_t)((int64_t)world->h * worker->index / 4);
+        int32_t y1 = (int32_t)((int64_t)world->h * (worker->index + 1) / 4);
+        pthread_mutex_unlock(&pool->mutex);
+        wv_apply_lighting_rows(world, grid, grid_w, y0, y1);
+        pthread_mutex_lock(&pool->mutex);
+        if (++pool->done == 3) pthread_cond_signal(&pool->finished);
+    }
+    pthread_mutex_unlock(&pool->mutex);
+    return NULL;
+}
+
+static wv_light_pool *wv_light_pool_create(void)
+{
+    wv_light_pool *pool = calloc(1, sizeof *pool);
+    if (!pool) return NULL;
+    if (pthread_mutex_init(&pool->mutex, NULL) != 0) { free(pool); return NULL; }
+    if (pthread_cond_init(&pool->job, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mutex); free(pool); return NULL;
+    }
+    if (pthread_cond_init(&pool->finished, NULL) != 0) {
+        pthread_cond_destroy(&pool->job); pthread_mutex_destroy(&pool->mutex); free(pool); return NULL;
+    }
+    int created = 0;
+    for (; created < 3; ++created) {
+        pool->workers[created].pool = pool;
+        pool->workers[created].index = created + 1;
+        if (pthread_create(&pool->threads[created], NULL, wv_light_worker_main, &pool->workers[created]) != 0) break;
+    }
+    if (created != 3) {
+        pthread_mutex_lock(&pool->mutex); pool->stop = true;
+        pthread_cond_broadcast(&pool->job); pthread_mutex_unlock(&pool->mutex);
+        for (int i = 0; i < created; ++i) pthread_join(pool->threads[i], NULL);
+        pthread_cond_destroy(&pool->finished); pthread_cond_destroy(&pool->job);
+        pthread_mutex_destroy(&pool->mutex); free(pool); return NULL;
+    }
+    return pool;
+}
+#endif
+
+static void wv_light_pool_destroy(void *ptr)
+{
+#if defined(TOD_HAVE_PTHREAD)
+    wv_light_pool *pool = ptr;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->mutex); pool->stop = true;
+    pthread_cond_broadcast(&pool->job); pthread_mutex_unlock(&pool->mutex);
+    for (int i = 0; i < 3; ++i) pthread_join(pool->threads[i], NULL);
+    pthread_cond_destroy(&pool->finished); pthread_cond_destroy(&pool->job);
+    pthread_mutex_destroy(&pool->mutex); free(pool);
+#else
+    (void)ptr;
+#endif
+}
+
+static void wv_light_dispatch(tod_world_view *wv, tod_canvas *world, const uint16_t *grid, int32_t grid_w)
+{
+#if defined(TOD_HAVE_PTHREAD)
+    if (world->h >= 128) {
+        if (!wv->light_pool) wv->light_pool = wv_light_pool_create();
+        wv_light_pool *pool = wv->light_pool;
+        if (pool) {
+            pthread_mutex_lock(&pool->mutex);
+            pool->world = world; pool->grid = grid; pool->grid_w = grid_w;
+            pool->done = 0; ++pool->generation;
+            pthread_cond_broadcast(&pool->job);
+            pthread_mutex_unlock(&pool->mutex);
+            wv_apply_lighting_rows(world, grid, grid_w, 0, world->h / 4);
+            pthread_mutex_lock(&pool->mutex);
+            while (pool->done != 3) pthread_cond_wait(&pool->finished, &pool->mutex);
+            pthread_mutex_unlock(&pool->mutex);
+            return;
+        }
+    }
+#else
+    (void)wv;
+#endif
+    wv_apply_lighting_rows(world, grid, grid_w, 0, world->h);
+}
+
+static void wv_apply_lighting(tod_world_view *wv, tod_canvas *world, const tod_game *g, int32_t cam_x, int32_t cam_y)
 {
     if (!world || !world->rgba || !g || !g->level_loaded || world->w <= 0 || world->h <= 0)
         return;
 
     int32_t gw = world->w, gh = world->h;
     int32_t grid_w = (gw + 15) / 16 + 1, grid_h = (gh + 15) / 16 + 1;
-    uint16_t *grid = calloc((size_t)grid_w * (size_t)grid_h * 3u, sizeof *grid);
-    if (!grid) return;
+    size_t needed = (size_t)grid_w * (size_t)grid_h * 3u;
+    if (needed > wv->light_grid_cap) {
+        uint16_t *grown = realloc(wv->light_grid, needed * sizeof *grown);
+        if (!grown) return;
+        wv->light_grid = grown;
+        wv->light_grid_cap = needed;
+    }
+    uint16_t *grid = wv->light_grid;
 
     const tod_world_level_info *lvl = tod_world_ini_find(&g->world_ini, g->level_name);
     int32_t amb_raw = lvl ? (int32_t)lvl->ambient_light : 80;
     int32_t amb = 52 + (amb_raw * 168) / 255;
-    uint16_t br = (uint16_t)amb, bg = (uint16_t)((amb * 244) / 255), bb = (uint16_t)((amb * 222) / 255);
+    int zone = wv_zone(g->level_name);
+    uint16_t br = (uint16_t)(amb * (zone == 1 ? 220 : zone == 3 ? 248 : 255) / 255);
+    uint16_t bg = (uint16_t)(amb * (zone == 1 ? 235 : zone == 2 ? 215 : zone == 3 ? 250 : 240) / 255);
+    uint16_t bb = (uint16_t)(amb * (zone == 1 ? 255 : zone == 2 ? 235 : zone == 3 ? 242 : 212) / 255);
 
     size_t total_verts = (size_t)grid_w * (size_t)grid_h;
     for (size_t i = 0; i < total_verts; ++i) {
@@ -2731,35 +3202,7 @@ static void wv_apply_lighting(tod_canvas *world, const tod_game *g, int32_t cam_
         if (rx > 640) rx = 640;
         int32_t ry = (rx * 3) / 4;
 
-        if (lx + rx < 0 || lx - rx > gw || ly + ry < 0 || ly - ry > gh)
-            continue;
-
-        int32_t gx0 = (lx - rx) / 16; if (gx0 < 0) gx0 = 0;
-        int32_t gx1 = (lx + rx + 15) / 16; if (gx1 >= grid_w) gx1 = grid_w - 1;
-        int32_t gy0 = (ly - ry) / 16; if (gy0 < 0) gy0 = 0;
-        int32_t gy1 = (ly + ry + 15) / 16; if (gy1 >= grid_h) gy1 = grid_h - 1;
-
-        for (int32_t gy = gy0; gy <= gy1; ++gy) {
-            for (int32_t gx = gx0; gx <= gx1; ++gx) {
-                int64_t dx = (int64_t)(gx * 16 - lx), dy = (int64_t)(gy * 16 - ly);
-                int64_t u = (dx * 256) / rx, v = (dy * 256) / ry;
-                int64_t d2 = u * u + v * v;
-                if (d2 >= 65536) continue;
-                uint32_t dist = wv_isqrt64((uint64_t)d2);
-                if (dist >= 256u) continue;
-                uint32_t t = 256u - dist;
-                uint32_t w = (t * t) >> 8;
-                w = (w * (uint32_t)flick_pct) / 100u;
-
-                uint16_t *cell = grid + ((size_t)gy * (size_t)grid_w + (size_t)gx) * 3u;
-                uint32_t cr = (uint32_t)cell[0] + (((uint32_t)lr * w) >> 8);
-                uint32_t cg = (uint32_t)cell[1] + (((uint32_t)lg * w) >> 8);
-                uint32_t cb = (uint32_t)cell[2] + (((uint32_t)lb * w) >> 8);
-                cell[0] = (uint16_t)(cr > 285u ? 285u : cr);
-                cell[1] = (uint16_t)(cg > 285u ? 285u : cg);
-                cell[2] = (uint16_t)(cb > 285u ? 285u : cb);
-            }
-        }
+        wv_add_light(grid, grid_w, grid_h, gw, gh, lx, ly, rx, ry, lr, lg, lb, (uint32_t)flick_pct);
     }
 
     for (int32_t hi = 0; hi < TOD_GAME_PARTY; ++hi) {
@@ -2771,62 +3214,24 @@ static void wv_apply_lighting(tod_canvas *world, const tod_game *g, int32_t cam_
         int32_t lg = (hi == g->active_hero) ? 176 : 100;
         int32_t lb = (hi == g->active_hero) ? 142 : 82;
 
-        if (lx + rx < 0 || lx - rx > gw || ly + ry < 0 || ly - ry > gh)
-            continue;
-
-        int32_t gx0 = (lx - rx) / 16; if (gx0 < 0) gx0 = 0;
-        int32_t gx1 = (lx + rx + 15) / 16; if (gx1 >= grid_w) gx1 = grid_w - 1;
-        int32_t gy0 = (ly - ry) / 16; if (gy0 < 0) gy0 = 0;
-        int32_t gy1 = (ly + ry + 15) / 16; if (gy1 >= grid_h) gy1 = grid_h - 1;
-
-        for (int32_t gy = gy0; gy <= gy1; ++gy) {
-            for (int32_t gx = gx0; gx <= gx1; ++gx) {
-                int64_t dx = (int64_t)(gx * 16 - lx), dy = (int64_t)(gy * 16 - ly);
-                int64_t u = (dx * 256) / rx, v = (dy * 256) / ry;
-                int64_t d2 = u * u + v * v;
-                if (d2 >= 65536) continue;
-                uint32_t dist = wv_isqrt64((uint64_t)d2);
-                if (dist >= 256u) continue;
-                uint32_t t = 256u - dist;
-                uint32_t w = (t * t) >> 8;
-
-                uint16_t *cell = grid + ((size_t)gy * (size_t)grid_w + (size_t)gx) * 3u;
-                uint32_t cr = (uint32_t)cell[0] + (((uint32_t)lr * w) >> 8);
-                uint32_t cg = (uint32_t)cell[1] + (((uint32_t)lg * w) >> 8);
-                uint32_t cb = (uint32_t)cell[2] + (((uint32_t)lb * w) >> 8);
-                cell[0] = (uint16_t)(cr > 285u ? 285u : cr);
-                cell[1] = (uint16_t)(cg > 285u ? 285u : cg);
-                cell[2] = (uint16_t)(cb > 285u ? 285u : cb);
-            }
-        }
+        wv_add_light(grid, grid_w, grid_h, gw, gh, lx, ly, rx, ry, lr, lg, lb, 100);
+        wv_status_light(grid, grid_w, grid_h, gw, gh, lx, ly, &g->party[hi].status);
     }
 
-    for (int32_t y = 0; y < gh; ++y) {
-        int32_t gy = y >> 4;
-        uint32_t fy = (uint32_t)(y & 15), ify = 16u - fy;
-        uint8_t *row = world->rgba + (size_t)y * world->stride;
-        const uint16_t *g0 = grid + (size_t)gy * (size_t)grid_w * 3u;
-        const uint16_t *g1 = g0 + (size_t)grid_w * 3u;
-        for (int32_t x = 0; x < gw; ++x) {
-            uint8_t *px = row + (size_t)x * 4u;
-            if ((px[0] | px[1] | px[2]) == 0) continue;
-            int32_t gx = x >> 4;
-            uint32_t fx = (uint32_t)(x & 15), ifx = 16u - fx;
-            uint32_t w00 = ifx * ify, w10 = fx * ify, w01 = ifx * fy, w11 = fx * fy;
-            const uint16_t *c00 = g0 + (size_t)gx * 3u;
-            const uint16_t *c10 = c00 + 3;
-            const uint16_t *c01 = g1 + (size_t)gx * 3u;
-            const uint16_t *c11 = c01 + 3;
-            uint32_t mr = (c00[0]*w00 + c10[0]*w10 + c01[0]*w01 + c11[0]*w11) >> 8;
-            uint32_t mg = (c00[1]*w00 + c10[1]*w10 + c01[1]*w01 + c11[1]*w11) >> 8;
-            uint32_t mb = (c00[2]*w00 + c10[2]*w10 + c01[2]*w01 + c11[2]*w11) >> 8;
-            uint32_t nr = ((uint32_t)px[0] * mr) >> 8; px[0] = nr > 255u ? 255u : (uint8_t)nr;
-            uint32_t ng = ((uint32_t)px[1] * mg) >> 8; px[1] = ng > 255u ? 255u : (uint8_t)ng;
-            uint32_t nb = ((uint32_t)px[2] * mb) >> 8; px[2] = nb > 255u ? 255u : (uint8_t)nb;
-        }
+    for (size_t i = 0; i < g->actor_count; ++i) {
+        const tod_game_actor *a = &g->actors[i];
+        if (a->active && a->alive) wv_status_light(grid,grid_w,grid_h,gw,gh,(int32_t)(a->x / 65536)-cam_x,(int32_t)(a->y / 65536)-cam_y-24,&a->status);
+    }
+    for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
+        const tod_game_proj *p = &g->projs[i];
+        static const int col[6][4] = {{230,140,50,120},{255,130,35,175},{75,215,255,160},{215,165,65,150},{135,180,255,210},{185,70,240,175}};
+        if (!p->active || p->element >= TOD_ELEM_COUNT) continue;
+        if (p->element == TOD_ELEM_PHYSICAL && p->from_party && p->owner_hero < TOD_GAME_PARTY && g->party[p->owner_hero].weapon_class == TOD_WEAPON_BOW) continue;
+        const int *c = col[p->element];
+        wv_add_light(grid,grid_w,grid_h,gw,gh,(int32_t)(p->x/65536)-cam_x,(int32_t)(p->y/65536)-cam_y,c[3],c[3]*3/4,c[0],c[1],c[2],100);
     }
 
-    free(grid);
+    wv_light_dispatch(wv, world, grid, grid_w);
 }
 
 static void wv_dialogue(const tod_world_view *wv, tod_canvas *c, const tod_game *g, int32_t bottom)
@@ -2945,11 +3350,12 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
 {
     if (!wv || !canvas)
         return;
-    tod_canvas_clear(canvas, 0, 0, 0, 255);
-    if (wv->playing_movie) { wv_movie_render(wv, canvas); return; }
-    if (wv->show_title) { wv_title_render(wv, canvas); return; }
-    if (!g)
+    if (wv->playing_movie) { tod_canvas_clear(canvas, 0, 0, 0, 255); wv_movie_render(wv, canvas); return; }
+    if (wv->show_title) { tod_canvas_clear(canvas, 0, 0, 0, 255); wv_title_render(wv, canvas); return; }
+    if (!g) {
+        tod_canvas_clear(canvas, 0, 0, 0, 255);
         return;
+    }
 
     wv_sync_level(wv, g);
     const bool orig_ui = wv_orig_ui(wv, canvas->w, canvas->h);
@@ -2958,11 +3364,157 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
     int32_t gw = canvas->w;
     int32_t gh = orig_ui ? canvas->h : (hud.gameplay_h > 0 ? hud.gameplay_h : canvas->h);
     int32_t cam_x = (int32_t)g->cam_x, cam_y = (int32_t)g->cam_y;
+    bool interpolate = wv->interp_valid && wv->interp_transitions == g->transitions && wv->interp_alpha < 0.999f;
+    if (interpolate) {
+        cam_x = wv_lerp_i32(wv->prev_cam_x, cam_x, wv->interp_alpha);
+        cam_y = wv_lerp_i32(wv->prev_cam_y, cam_y, wv->interp_alpha);
+    }
     tod_canvas world = *canvas;
     world.h = gh;
     const tod_font *font = &wv->font;
     const tod_world_lex *lex = &g->lex;
     const tod_game_hero *hero = g->active_hero < TOD_GAME_PARTY ? &g->party[g->active_hero] : NULL;
+
+    uint8_t dynamic_ns_buf[2048] = {0};
+    uint8_t *dynamic_ns = lex->sprite_count <= sizeof dynamic_ns_buf ? dynamic_ns_buf :
+                          calloc(lex->sprite_count, 1);
+    bool cache_safe = dynamic_ns && g->level_loaded && gw > 0 && gh > 0 && gw <= 4096 && gh <= 4096 &&
+                      cam_x >= INT32_MIN + 128 && cam_y >= INT32_MIN + 128;
+    tod_hasher bg_hasher;
+    uint64_t bg_sprite_hash = 0;
+    if (cache_safe) {
+        tod_hasher_init(&bg_hasher);
+        tod_hasher_u64(&bg_hasher, (uint64_t)lex->sprite_count);
+        tod_hasher_u64(&bg_hasher, lex->grid_cell_count);
+        for (size_t i = 0; i < lex->grid_cell_count; ++i) {
+            const tod_world_lex_cell *cell = &lex->grid_cells[i];
+            tod_hasher_u64(&bg_hasher, (uint64_t)cell->u);
+            tod_hasher_u64(&bg_hasher, (uint64_t)cell->v);
+            tod_hasher_u64(&bg_hasher, cell->link_idx);
+        }
+        tod_hasher_u64(&bg_hasher, lex->link_count);
+        for (size_t i = 0; i < lex->link_count; ++i) {
+            tod_hasher_u64(&bg_hasher, lex->links[i].res_idx);
+            tod_hasher_u64(&bg_hasher, lex->links[i].pal_idx);
+        }
+        tod_hasher_u64(&bg_hasher, lex->res_count);
+        tod_hasher_u64(&bg_hasher, wv->rex_count);
+        for (size_t i = 0; i < lex->res_count; ++i) {
+            const tod_world_lex_res *res = &lex->resources[i];
+            tod_hasher_u64(&bg_hasher, res->kind);
+            tod_hasher_u64(&bg_hasher, res->frames);
+            tod_hasher_u64(&bg_hasher, res->w);
+            tod_hasher_u64(&bg_hasher, res->h);
+            tod_hasher_bytes(&bg_hasher, res->name, sizeof res->name);
+            tod_hasher_u64(&bg_hasher, wv->lex_res_rex[i]);
+            tod_hasher_u64(&bg_hasher, wv->lex_res_entry[i]);
+        }
+    }
+    bool has_dynamic = false;
+    for (size_t i = 0; cache_safe && i < lex->sprite_count; ++i) {
+        const tod_world_lex_sprite *sp = &lex->sprites[i];
+        if (!sp->in_sortable) {
+            tod_hasher_u8(&bg_hasher, sp->in_sortable);
+            tod_hasher_u8(&bg_hasher, sp->alt_state);
+            tod_hasher_u8(&bg_hasher, sp->emlt_state);
+            tod_hasher_u8(&bg_hasher, sp->is_anim);
+            tod_hasher_u8(&bg_hasher, sp->loop_anim);
+            tod_hasher_u32(&bg_hasher, sp->extra);
+            tod_hasher_u32(&bg_hasher, sp->res_idx);
+            tod_hasher_u32(&bg_hasher, sp->pal_idx);
+            tod_hasher_u32(&bg_hasher, (uint32_t)sp->x);
+            tod_hasher_u32(&bg_hasher, (uint32_t)sp->y);
+        }
+        bool opened = sp->emlt_id >= 0 && sp->emlt_id < 512 &&
+            (g->emlt_opened[(size_t)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63u)));
+        if (!sp->in_sortable && !(sp->emlt_id >= 0 ? sp->emlt_state != (uint8_t)opened : sp->alt_state) &&
+            sp->res_idx < lex->res_count && sp->is_anim &&
+            lex->resources[sp->res_idx].frames > 1 && sp->loop_anim) {
+            dynamic_ns[i] = 1; has_dynamic = true;
+        }
+    }
+    if (cache_safe) bg_sprite_hash = tod_hasher_digest(&bg_hasher);
+    for (size_t j = 0; cache_safe && has_dynamic && j < lex->sprite_count; ++j) {
+        const tod_world_lex_sprite *sp = &lex->sprites[j];
+        bool opened = sp->emlt_id >= 0 && sp->emlt_id < 512 &&
+            (g->emlt_opened[(size_t)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63u)));
+        if (dynamic_ns[j] || sp->in_sortable || sp->res_idx >= lex->res_count ||
+            (sp->emlt_id >= 0 ? sp->emlt_state != (uint8_t)opened : sp->alt_state)) continue;
+        const tod_world_lex_res *res = &lex->resources[sp->res_idx];
+        int64_t mx = res->w ? (int64_t)res->w : 1024, my = res->h ? (int64_t)res->h : 1024;
+        for (size_t a = 0; a < j; ++a) if (dynamic_ns[a]) {
+            const tod_world_lex_sprite *other = &lex->sprites[a];
+            const tod_world_lex_res *r = &lex->resources[other->res_idx];
+            int64_t ox = r->w ? (int64_t)r->w : 1024, oy = r->h ? (int64_t)r->h : 1024;
+            int64_t dx = (int64_t)sp->x - other->x, dy = (int64_t)sp->y - other->y;
+            if (dx >= -mx - ox && dx <= mx + ox && dy >= -my - oy && dy <= my + oy) {
+                dynamic_ns[j] = 1; break;
+            }
+        }
+    }
+    bool cache_hit = cache_safe && wv->bg_valid && wv->bg_cache.rgba &&
+        wv->bg_cache.w >= gw && wv->bg_cache.h >= gh && wv->bg_transitions == g->transitions &&
+        wv->bg_sprite_hash == bg_sprite_hash &&
+        memcmp(wv->bg_emlt_opened, g->emlt_opened, sizeof wv->bg_emlt_opened) == 0 &&
+        cam_x >= wv->bg_cam_x && cam_y >= wv->bg_cam_y &&
+        (int64_t)cam_x + gw <= (int64_t)wv->bg_cam_x + wv->bg_cache.w &&
+        (int64_t)cam_y + gh <= (int64_t)wv->bg_cam_y + wv->bg_cache.h;
+    if (!cache_hit && cache_safe) {
+        int32_t cw = gw > 3840 ? 4096 : gw + 256;
+        int32_t ch = gh > 3840 ? 4096 : gh + 256;
+        if (wv->bg_cache.w != cw || wv->bg_cache.h != ch) {
+            tod_canvas_free(&wv->bg_cache);
+            (void)tod_canvas_init(&wv->bg_cache, cw, ch);
+        }
+        wv->bg_valid = false;
+        if (wv->bg_cache.rgba) {
+            wv->bg_cam_x = (int32_t)((int64_t)cam_x - (cw - gw < 128 ? cw - gw : 128));
+            wv->bg_cam_y = (int32_t)((int64_t)cam_y - (ch - gh < 128 ? ch - gh : 128));
+            wv->bg_transitions = g->transitions;
+            wv->bg_sprite_hash = bg_sprite_hash;
+            memcpy(wv->bg_emlt_opened, g->emlt_opened, sizeof wv->bg_emlt_opened);
+            tod_canvas_clear(&wv->bg_cache, 0, 0, 0, 255);
+            for (size_t i = 0; i < lex->grid_cell_count; ++i) {
+                const tod_world_lex_cell *cell = &lex->grid_cells[i];
+                if (cell->link_idx >= lex->link_count) continue;
+                const tod_world_lex_link *lnk = &lex->links[cell->link_idx];
+                if (lnk->res_idx >= lex->res_count) continue;
+                int64_t x = 128 * ((int64_t)cell->u + cell->v) - wv->bg_cam_x;
+                int64_t y = 64 * ((int64_t)cell->v - cell->u) - 64 - wv->bg_cam_y;
+                if (x < -384 || x >= cw + 384 || y < -256 || y >= ch + 256) continue;
+                const tod_s8_image *img = wv_get_level_frame(wv, lex, lnk->res_idx, lnk->pal_idx, 0);
+                if (img) tod_canvas_blit_s8(&wv->bg_cache, (int32_t)x, (int32_t)y, img, false, 255, 255, 255);
+            }
+            for (size_t i = 0; i < lex->sprite_count; ++i) {
+                const tod_world_lex_sprite *sp = &lex->sprites[i];
+                bool opened = sp->emlt_id >= 0 && sp->emlt_id < 512 &&
+                    (g->emlt_opened[(size_t)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63u)));
+                if (sp->in_sortable || dynamic_ns[i] || (sp->emlt_id >= 0 ? sp->emlt_state != (uint8_t)opened : sp->alt_state) || sp->res_idx >= lex->res_count) continue;
+                const tod_world_lex_res *res = &lex->resources[sp->res_idx];
+                int64_t x = (int64_t)sp->x - wv->bg_cam_x, y = (int64_t)sp->y - wv->bg_cam_y;
+                int64_t mx = res->w ? res->w : 1024, my = res->h ? res->h : 1024;
+                if (x < -mx || x >= cw + mx || y < -my || y >= ch + my) continue;
+                uint16_t frame = 0;
+                if (sp->is_anim && res->frames > 1) {
+                    if (sp->extra > 0 && sp->extra < res->frames) frame = (uint16_t)sp->extra;
+                    else if (opened) frame = (uint16_t)(res->frames - 1u);
+                }
+                const tod_s8_image *img = wv_get_level_frame(wv, lex, sp->res_idx, sp->pal_idx, frame);
+                if (img) tod_canvas_blit_s8(&wv->bg_cache, (int32_t)x, (int32_t)y, img, false, 255, 255, 255);
+            }
+            wv->bg_valid = true;
+            cache_hit = true;
+        }
+    }
+    if (cache_hit) {
+        size_t src_x = (size_t)((int64_t)cam_x - (int64_t)wv->bg_cam_x);
+        size_t src_y = (size_t)((int64_t)cam_y - (int64_t)wv->bg_cam_y);
+        for (int32_t y = 0; y < gh; ++y)
+            memcpy(world.rgba + (size_t)y * world.stride,
+                   wv->bg_cache.rgba + (src_y + (size_t)y) * wv->bg_cache.stride + src_x * 4u,
+                   (size_t)gw * 4u);
+        if (gh < canvas->h) tod_canvas_fill_rect(canvas, 0, gh, canvas->w, canvas->h - gh, 0, 0, 0, 255);
+    } else tod_canvas_clear(canvas, 0, 0, 0, 255);
 
     if (!g->level_loaded) {
         for (int32_t y = -(int32_t)(((int64_t)cam_y % 64 + 64) % 64); y < gh; y += 64)
@@ -2977,7 +3529,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
 
-    if (g->level_loaded && lex->grid_cell_count > 0 && lex->link_count > 0) {
+    if (!cache_hit && g->level_loaded && lex->grid_cell_count > 0 && lex->link_count > 0) {
         for (size_t i = 0; i < lex->grid_cell_count; ++i) {
             const tod_world_lex_cell *cell = &lex->grid_cells[i];
             if (cell->link_idx >= lex->link_count)
@@ -2997,7 +3549,9 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
     }
 
     enum { CAP = 4096, LEX_SPRITE = 0, PORTAL, ENTRANCE, PROP, LOOT, HERO, ACTOR };
-    wv_draw_item *queue = malloc(CAP * sizeof *queue);
+    if (!wv->draw_queue)
+        wv->draw_queue = malloc(CAP * sizeof(wv_draw_item));
+    wv_draw_item *queue = wv->draw_queue;
     size_t count = 0;
     /* Queue actors and markers before scenery so the cap favors gameplay. */
     for (unsigned kind = PORTAL; queue && kind <= ACTOR; ++kind) {
@@ -3032,13 +3586,17 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 wx = g->loot[i].x;
                 wy = g->loot[i].y;
             } else if (kind == HERO) {
-                wx = (int32_t)(g->party[i].x / 65536);
-                wy = (int32_t)(g->party[i].y / 65536);
+                bool interp_hero = interpolate && wv->prev_hero_tag[i] == wv_hero_tag(&g->party[i]);
+                wx = (int32_t)((interp_hero ? wv_lerp_i64(wv->prev_hero_x[i], g->party[i].x, wv->interp_alpha) : g->party[i].x) / 65536);
+                wy = (int32_t)((interp_hero ? wv_lerp_i64(wv->prev_hero_y[i], g->party[i].y, wv->interp_alpha) : g->party[i].y) / 65536);
             } else {
                 if (!g->actors[i].active)
                     continue;
-                wx = (int32_t)(g->actors[i].x / 65536);
-                wy = (int32_t)(g->actors[i].y / 65536);
+                bool interp_actor = interpolate && i < wv->prev_actor_count &&
+                                    wv->prev_actor_active[i] &&
+                                    wv->prev_actor_tag[i] == wv_actor_tag(&g->actors[i]);
+                wx = (int32_t)((interp_actor ? wv_lerp_i64(wv->prev_actor_x[i], g->actors[i].x, wv->interp_alpha) : g->actors[i].x) / 65536);
+                wy = (int32_t)((interp_actor ? wv_lerp_i64(wv->prev_actor_y[i], g->actors[i].y, wv->interp_alpha) : g->actors[i].y) / 65536);
             }
             int64_t x = (int64_t)wx - cam_x, y = (int64_t)wy - cam_y;
             if (x >= -320 && x < (int64_t)gw + 320 && y >= -240 && y < (int64_t)gh + 240) {
@@ -3097,12 +3655,14 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 };
                 ++count;
             }
-        } else {
+        } else if (!cache_hit || dynamic_ns[i]) {
             const tod_s8_image *img = wv_get_level_frame(wv, lex, sp->res_idx, sp->pal_idx, frame);
             if (img)
                 tod_canvas_blit_s8(&world, (int32_t)x, (int32_t)y, img, false, 255, 255, 255);
         }
     }
+
+    if (dynamic_ns != dynamic_ns_buf) free(dynamic_ns);
 
     int32_t hero_sx[TOD_GAME_PARTY] = {0}, hero_sy[TOD_GAME_PARTY] = {0};
     int32_t hero_wx[TOD_GAME_PARTY] = {0}, hero_wy[TOD_GAME_PARTY] = {0};
@@ -3120,6 +3680,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
 
+    memset(wv->cutaway_seen, 0, sizeof wv->cutaway_seen);
     if (count > 1) {
         qsort(queue, count, sizeof *queue, wv_draw_order);
         if (g->level_loaded)
@@ -3165,10 +3726,20 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                         }
                     }
                 }
-                if (occludes)
+                size_t k = 0;
+                while (k < wv->cutaway_count && wv->cutaway_id[k] != item->idx) ++k;
+                if (occludes && k == wv->cutaway_count && k < TOD_WV_MAX_CUTAWAY) {
+                    wv->cutaway_id[k] = item->idx; wv->cutaway_alpha[k] = 255; ++wv->cutaway_count;
+                }
+                if (k < wv->cutaway_count) {
+                    if (occludes) {
+                        wv->cutaway_seen[k] = 1;
+                        wv->cutaway_alpha[k] = (uint8_t)(wv->cutaway_alpha[k] > 160 ? wv->cutaway_alpha[k] - 28 : 132);
+                    }
+                    tod_canvas_blit_s8_alpha(&world, x, y, img, wv->cutaway_alpha[k], 255, 255, 255);
+                } else if (occludes) {
                     tod_canvas_blit_s8_alpha(&world, x, y, img, 132, 255, 255, 255);
-                else
-                    tod_canvas_blit_s8(&world, x, y, img, false, 255, 255, 255);
+                } else tod_canvas_blit_s8(&world, x, y, img, false, 255, 255, 255);
             }
         } else if (item->kind == ENTRANCE) {
             wv_entrance(&world, font, g, hero, &g->entrances[item->idx], x, y);
@@ -3248,6 +3819,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                     green = boss ? 200 : 225;
                     b = boss ? 165 : 255;
                 }
+                if (alive) wv_contact_shadow(&world, x, y);
                 tod_canvas_blit_shadow(&world, x, y, img, ax, head);
                 tod_canvas_blit_rgba(&world, ax, head, img->rgba, img->width, img->height,
                                      (size_t)img->width * 4, false, r, green, b);
@@ -3287,11 +3859,32 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 wv_meter(&world, x - 14, head - 5, 28, 3, a->hp, a->max_hp, 195, 43, 69);
         }
     }
-    free(queue);
+    for (size_t k = 0; k < wv->cutaway_count;) {
+        if (!wv->cutaway_seen[k]) {
+            unsigned a = wv->cutaway_alpha[k] + 28u;
+            if (a >= 255u) {
+                --wv->cutaway_count;
+                wv->cutaway_id[k] = wv->cutaway_id[wv->cutaway_count];
+                wv->cutaway_alpha[k] = wv->cutaway_alpha[wv->cutaway_count];
+                wv->cutaway_seen[k] = wv->cutaway_seen[wv->cutaway_count];
+                continue;
+            }
+            wv->cutaway_alpha[k] = (uint8_t)a;
+        }
+        ++k;
+    }
 
     for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
         const tod_game_proj *p = &g->projs[i];
-        int64_t x = p->x / 65536 - cam_x, y = p->y / 65536 - cam_y;
+        int64_t px = p->x, py = p->y;
+        uint64_t cur_proj_tag = wv_proj_tag(p);
+        if (interpolate && wv->prev_proj_active[i] &&
+            wv->prev_proj_tag[i] == cur_proj_tag &&
+            wv->prev_proj_ttl[i] == p->ttl + 1u) {
+            px = wv_lerp_i64(wv->prev_proj_x[i], px, wv->interp_alpha);
+            py = wv_lerp_i64(wv->prev_proj_y[i], py, wv->interp_alpha);
+        }
+        int64_t x = px / 65536 - cam_x, y = py / 65536 - cam_y;
         if (!p->active || x < -12 || x >= (int64_t)gw + 12 || y < -12 || y >= (int64_t)gh + 12)
             continue;
         int32_t dx = p->vx > 0 ? 1 : (p->vx < 0 ? -1 : 0);
@@ -3350,7 +3943,19 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
 
-    wv_apply_lighting(&world, g, cam_x, cam_y);
+    wv_apply_lighting(wv, &world, g, cam_x, cam_y);
+    wv_update_fx(wv, g, cam_x, cam_y, gw, gh);
+    wv_draw_fx(wv, &world, cam_x, cam_y);
+    if (!wv->fx_disabled) for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
+        const tod_game_proj *p = &g->projs[i];
+        if (!p->active || p->element != TOD_ELEM_LIGHTNING) continue;
+        int32_t x = (int32_t)(p->x / 65536) - cam_x, y = (int32_t)(p->y / 65536) - cam_y;
+        int dx = p->vx > 0 ? 1 : p->vx < 0 ? -1 : 0, dy = p->vy > 0 ? 1 : p->vy < 0 ? -1 : 0;
+        for (int j = 0; j < 12; ++j) {
+            int zig = (j / 4 == 1) ? 2 : (j / 4 == 2 ? -1 : 0);
+            wv_add_pixel(&world, x - dx*j - dy*zig, y - dy*j + dx*zig, 135, 180, 255, 0);
+        }
+    }
 
     if (orig_ui) {
         wv_orig_hud_render(wv, canvas, g);

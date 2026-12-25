@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 typedef struct {
   int64_t x0, y0, x1, y1;
 } canvas_clip;
@@ -44,6 +48,24 @@ void tod_canvas_free(tod_canvas *c)
   }
 }
 
+static void fill_span(uint8_t *dst, size_t count, const uint8_t color[4])
+{
+  uint32_t px;
+  memcpy(&px, color, sizeof px);
+  uint64_t px2 = (uint64_t)px | ((uint64_t)px << 32);
+  if (color[0] == color[1] && color[0] == color[2] && color[0] == color[3]) {
+    memset(dst, color[0], count * 4u);
+    return;
+  }
+  while (count >= 2u) {
+    memcpy(dst, &px2, sizeof px2);
+    dst += 8;
+    count -= 2u;
+  }
+  if (count)
+    memcpy(dst, &px, sizeof px);
+}
+
 void tod_canvas_clear(tod_canvas *c, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
   if (!c || !c->rgba)
@@ -51,21 +73,32 @@ void tod_canvas_clear(tod_canvas *c, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
   const uint8_t color[] = {r, g, b, a};
   for (int32_t y = 0; y < c->h; y++) {
     uint8_t *dst = c->rgba + (size_t)y * c->stride;
-    for (int32_t x = 0; x < c->w; x++, dst += 4)
-      memcpy(dst, color, sizeof color);
+    if (c->w > 0)
+      fill_span(dst, (size_t)c->w, color);
   }
+}
+
+static inline unsigned div255(unsigned x)
+{
+  return ((x + 128u) * 257u) >> 16;
 }
 
 /* Source over with straight (unassociated) RGBA on both sides. */
 static void blend_pixel(uint8_t *dst, const uint8_t color[4])
 {
+  if (dst[3] == 255u) {
+    unsigned a = color[3], inv = 255u - a;
+    for (size_t i = 0; i < 3; i++)
+      dst[i] = (uint8_t)div255(color[i] * a + dst[i] * inv);
+    return;
+  }
   unsigned src_weight = color[3] * 255u;
   unsigned dst_weight = dst[3] * (255u - color[3]);
   unsigned total = src_weight + dst_weight;
   for (size_t i = 0; i < 3; i++)
     dst[i] = (uint8_t)((color[i] * src_weight + dst[i] * dst_weight +
                         total / 2u) / total);
-  dst[3] = (uint8_t)((total + 127u) / 255u);
+  dst[3] = (uint8_t)div255(total);
 }
 
 static void fill_rect(tod_canvas *c, int64_t x, int64_t y, int64_t w,
@@ -75,13 +108,21 @@ static void fill_rect(tod_canvas *c, int64_t x, int64_t y, int64_t w,
   if (!color[3] || !clip_rect(c, x, y, w, h, &clip))
     return;
 
+  unsigned a = color[3], inv = 255u - a;
+  unsigned weighted[3] = {color[0] * a, color[1] * a, color[2] * a};
   for (int64_t yy = clip.y0; yy < clip.y1; yy++) {
     uint8_t *dst = c->rgba + (size_t)yy * c->stride + (size_t)clip.x0 * 4u;
+    if (a == 255u) {
+      fill_span(dst, (size_t)(clip.x1 - clip.x0), color);
+      continue;
+    }
     for (int64_t xx = clip.x0; xx < clip.x1; xx++, dst += 4) {
-      if (color[3] == 255)
-        memcpy(dst, color, 4);
-      else
+      if (dst[3] == 255u) {
+        for (size_t i = 0; i < 3; i++)
+          dst[i] = (uint8_t)div255(weighted[i] + dst[i] * inv);
+      } else {
         blend_pixel(dst, color);
+      }
     }
   }
 }
@@ -118,28 +159,105 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
       (size_t)(h - 1) > (SIZE_MAX - (size_t)w * 4u) / stride)
     return;
 
+  bool untinted = !tint || (tint[0] == 255u && tint[1] == 255u && tint[2] == 255u);
   for (int64_t yy = clip.y0; yy < clip.y1; yy++) {
     const uint8_t *src = rgba + (size_t)(yy - y) * stride +
                          (size_t)(clip.x0 - x) * 4u;
     uint8_t *dst = c->rgba + (size_t)yy * c->stride + (size_t)clip.x0 * 4u;
+    if (!additive && untinted && alpha_scale == 255u) {
+      int64_t xx = clip.x0;
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      for (; clip.x1 - xx >= 4; xx += 4, src += 16, dst += 16) {
+        uint8x16_t v = vld1q_u8(src);
+        uint32x4_t a = vshrq_n_u32(vreinterpretq_u32_u8(v), 24);
+#if defined(__aarch64__)
+        if (vmaxvq_u32(a) == 0u)
+          continue;
+        if (vminvq_u32(a) == 255u) {
+#else
+        uint32x2_t max2 = vpmax_u32(vget_low_u32(a), vget_high_u32(a));
+        uint32x2_t min2 = vpmin_u32(vget_low_u32(a), vget_high_u32(a));
+        if (vget_lane_u32(vpmax_u32(max2, max2), 0) == 0u)
+          continue;
+        if (vget_lane_u32(vpmin_u32(min2, min2), 0) == 255u) {
+#endif
+          vst1q_u8(dst, v);
+        } else {
+          for (size_t i = 0; i < 16u; i += 4u) {
+            if (src[i + 3u] == 255u)
+              memcpy(dst + i, src + i, 4u);
+            else if (src[i + 3u])
+              blend_pixel(dst + i, src + i);
+          }
+        }
+      }
+#else
+      for (; clip.x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
+        uint64_t p2;
+        memcpy(&p2, src, sizeof p2);
+        if ((src[3] | src[7]) == 0u)
+          continue;
+        if ((src[3] & src[7]) == 255u) {
+          memcpy(dst, &p2, sizeof p2);
+        } else {
+          for (size_t i = 0; i < 8u; i += 4u) {
+            if (src[i + 3u] == 255u)
+              memcpy(dst + i, src + i, 4u);
+            else if (src[i + 3u])
+              blend_pixel(dst + i, src + i);
+          }
+        }
+      }
+#endif
+      for (; xx < clip.x1; xx++, src += 4, dst += 4) {
+        if (src[3] == 255u)
+          memcpy(dst, src, 4u);
+        else if (src[3])
+          blend_pixel(dst, src);
+      }
+      continue;
+    }
+    if (!additive && untinted) {
+      int64_t xx = clip.x0;
+      for (; clip.x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
+        if ((src[3] | src[7]) == 0u)
+          continue;
+        for (size_t i = 0; i < 8u; i += 4u) {
+          unsigned sa = div255(src[i + 3u] * alpha_scale);
+          if (sa) {
+            uint8_t scaled[4] = {src[i], src[i + 1u], src[i + 2u], (uint8_t)sa};
+            blend_pixel(dst + i, scaled);
+          }
+        }
+      }
+      for (; xx < clip.x1; xx++, src += 4, dst += 4) {
+        unsigned sa = div255(src[3] * alpha_scale);
+        if (sa) {
+          uint8_t scaled[4] = {src[0], src[1], src[2], (uint8_t)sa};
+          blend_pixel(dst, scaled);
+        }
+      }
+      continue;
+    }
     for (int64_t xx = clip.x0; xx < clip.x1; xx++, src += 4, dst += 4) {
       unsigned sa = src[3];
       if (!sa)
         continue;
       if (alpha_scale < 255u) {
-        sa = (sa * alpha_scale + 127u) / 255u;
+        sa = div255(sa * alpha_scale);
         if (!sa)
           continue;
       }
       uint8_t tinted[4] = {src[0], src[1], src[2], (uint8_t)sa};
       if (tint) {
         for (size_t i = 0; i < 3; i++)
-          tinted[i] = (uint8_t)(((unsigned)src[i] * tint[i] + 127u) / 255u);
+          tinted[i] = (uint8_t)div255((unsigned)src[i] * tint[i]);
       }
 
       if (additive) {
         for (size_t i = 0; i < 3; i++) {
-          unsigned sum = dst[i] + (tinted[i] * sa + 127u) / 255u;
+          unsigned sum = dst[i] + div255(tinted[i] * sa);
           dst[i] = (uint8_t)(sum > 255u ? 255u : sum);
         }
         unsigned alpha = dst[3] + sa;
@@ -216,7 +334,6 @@ void tod_canvas_blit_shadow(tod_canvas *c, int32_t foot_x, int32_t foot_y,
 
   enum { MASK_W = 512, MASK_H = 256 };
   uint8_t seen[(MASK_W * MASK_H) / 8];
-  memset(seen, 0, sizeof seen);
 
   int64_t top_dy = (int64_t)foot_y - sprite_y;
   if (top_dy < -6)
@@ -224,6 +341,18 @@ void tod_canvas_blit_shadow(tod_canvas *c, int32_t foot_x, int32_t foot_y,
   int64_t max_pos_dy = top_dy > 0 ? top_dy : 0;
   int64_t bx0 = (int64_t)sprite_x - (max_pos_dy * 7) / 10;
   int64_t by0 = (int64_t)foot_y - (max_pos_dy * 30) / 100;
+  int64_t last_dy = top_dy - ((int64_t)img->height - 1);
+  if (last_dy < -6)
+    last_dy = -6;
+  int64_t max_shear = last_dy >= 0 ? -(last_dy * 7) / 10 : (-last_dy * 7) / 10;
+  int64_t max_y = last_dy >= 0 ? (int64_t)foot_y - (last_dy * 30) / 100
+                               : (int64_t)foot_y + (-last_dy * 30) / 100;
+  int64_t mw64 = (int64_t)sprite_x + (int64_t)img->width + max_shear - bx0;
+  int64_t mh64 = max_y - by0 + 1;
+  size_t mw = (size_t)(mw64 < MASK_W ? mw64 : MASK_W);
+  size_t mh = (size_t)(mh64 < MASK_H ? mh64 : MASK_H);
+  size_t mask_stride = (mw + 7u) / 8u;
+  memset(seen, 0, mh * mask_stride);
   const uint8_t shadow_col[4] = {16, 6, 4, 128};
 
   for (int32_t sy = 0; sy < (int32_t)img->height; sy++) {
@@ -239,7 +368,7 @@ void tod_canvas_blit_shadow(tod_canvas *c, int32_t foot_x, int32_t foot_y,
     const uint8_t *row = img->rgba + (size_t)sy * stride;
     uint8_t *dst_row = c->rgba + (size_t)sh_y * c->stride;
     int64_t my = sh_y - by0;
-    bool in_mask_y = my >= 0 && my < MASK_H;
+    bool in_mask_y = my >= 0 && (uint64_t)my < mh;
     for (int32_t sx = 0; sx < (int32_t)img->width; sx++) {
       if (row[(size_t)sx * 4u + 3u] < 64u)
         continue;
@@ -248,11 +377,12 @@ void tod_canvas_blit_shadow(tod_canvas *c, int32_t foot_x, int32_t foot_y,
         continue;
       if (in_mask_y) {
         int64_t mx = sh_x - bx0;
-        if (mx >= 0 && mx < MASK_W) {
-          size_t bit = (size_t)my * MASK_W + (size_t)mx;
-          if (seen[bit >> 3] & (uint8_t)(1u << (bit & 7u)))
+        if (mx >= 0 && (uint64_t)mx < mw) {
+          size_t byte = (size_t)my * mask_stride + (size_t)mx / 8u;
+          unsigned bit = (unsigned)mx & 7u;
+          if (seen[byte] & (uint8_t)(1u << bit))
             continue;
-          seen[bit >> 3] |= (uint8_t)(1u << (bit & 7u));
+          seen[byte] |= (uint8_t)(1u << bit);
         }
       }
       blend_pixel(dst_row + (size_t)sh_x * 4u, shadow_col);

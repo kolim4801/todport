@@ -17,6 +17,7 @@ enum {
     TOD_WV_MAX_REX_OPEN = 16,
     TOD_WV_REX_BUDGET_BYTES = (24u * 1024u * 1024u),
     TOD_WV_FRAME_CACHE_SLOTS = 256,
+    TOD_WV_FRAME_HASH_CAP = 512,
     TOD_WV_FRAME_BUDGET_BYTES = (24u * 1024u * 1024u),
     TOD_WV_MAX_CHAR_CACHE = 48
 };
@@ -49,6 +50,7 @@ typedef struct {
     tod_s8 *clips[5];
     uint8_t clip_armor[5];
     uint8_t clip_weapon[5];
+    uint8_t clip_state[5];
     tod_s8_palette clip_pals[5];
     bool has_clip_pal[5];
     uint64_t last_use;
@@ -176,6 +178,12 @@ typedef struct {
     int8_t seat_owner[4]; /* Seat 0 is MKB. Other seats store a pad index or -1. */
 } tod_wv_prompt_state;
 
+enum { TOD_WV_MAX_PARTICLES = 512, TOD_WV_MAX_CUTAWAY = 64 };
+typedef struct {
+    float x, y, vx, vy;
+    uint8_t r, g, b, life, max_life, size;
+} tod_wv_particle;
+
 typedef struct {
     const tod_vfs *vfs;
     tod_font font;
@@ -191,6 +199,15 @@ typedef struct {
     uint16_t lex_res_rex[TOD_WORLD_MAX_LEX_RES];
     uint16_t lex_res_entry[TOD_WORLD_MAX_LEX_RES];
     tod_wv_frame_slot frames[TOD_WV_FRAME_CACHE_SLOTS];
+    int16_t frame_hash[TOD_WV_FRAME_HASH_CAP];
+    void *light_pool;
+    tod_canvas bg_cache;
+    bool bg_valid;
+    int32_t bg_cam_x, bg_cam_y;
+    uint32_t bg_transitions;
+    uint64_t bg_sprite_hash;
+    uint64_t bg_emlt_opened[8];
+    void *draw_queue;
     size_t frame_bytes;
     tod_wv_char_entry chars[TOD_WV_MAX_CHAR_CACHE];
     uint64_t use_seq;
@@ -223,11 +240,37 @@ typedef struct {
     uint64_t last_msg_tick;
     tod_world_map automap;
     bool has_automap;
+    tod_wv_particle particles[TOD_WV_MAX_PARTICLES];
+    uint32_t vfx_rng;
+    uint64_t vfx_last_tick;
+    uint32_t vfx_last_transitions;
+    bool fx_disabled;
+    uint32_t cutaway_id[TOD_WV_MAX_CUTAWAY];
+    uint8_t cutaway_alpha[TOD_WV_MAX_CUTAWAY], cutaway_seen[TOD_WV_MAX_CUTAWAY];
+    size_t cutaway_count;
+    uint16_t *light_grid;
+    size_t light_grid_cap;
+    float interp_alpha;
+    bool interp_valid;
+    uint32_t interp_transitions;
+    int32_t prev_cam_x, prev_cam_y;
+    int64_t prev_hero_x[TOD_GAME_PARTY], prev_hero_y[TOD_GAME_PARTY];
+    uint64_t prev_hero_tag[TOD_GAME_PARTY];
+    int64_t prev_actor_x[TOD_GAME_MAX_ACTORS], prev_actor_y[TOD_GAME_MAX_ACTORS];
+    size_t prev_actor_count;
+    uint8_t prev_actor_active[TOD_GAME_MAX_ACTORS];
+    uint64_t prev_actor_tag[TOD_GAME_MAX_ACTORS];
+    int64_t prev_proj_x[TOD_GAME_MAX_PROJ], prev_proj_y[TOD_GAME_MAX_PROJ];
+    uint8_t prev_proj_active[TOD_GAME_MAX_PROJ];
+    uint32_t prev_proj_ttl[TOD_GAME_MAX_PROJ];
+    uint64_t prev_proj_tag[TOD_GAME_MAX_PROJ];
 } tod_world_view;
 
 int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, int32_t mx, int32_t my);
 int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs);
 void tod_world_view_shutdown(tod_world_view *wv);
+void tod_world_view_capture_prev(tod_world_view *wv, const tod_game *g);
+void tod_world_view_set_interp(tod_world_view *wv, float alpha);
 void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_game *g);
 size_t tod_world_view_cache_bytes(const tod_world_view *wv);
 int tod_world_view_hud_hit_hero(const tod_game *g, int32_t canvas_w,

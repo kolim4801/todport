@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <SDL.h>
@@ -290,6 +291,10 @@ int tod_presenter_init(tod_presenter *p, const tod_window *w, tod_rdrv drv)
 
 void tod_presenter_shutdown(tod_presenter *p)
 {
+  if (p->bloom_tex)
+    SDL_DestroyTexture(p->bloom_tex);
+  free(p->bloom_buf);
+  free(p->bloom_tmp);
   if (p->stream_tex)
     SDL_DestroyTexture((SDL_Texture *)p->stream_tex);
   if (p->pre_tex)
@@ -306,6 +311,16 @@ void tod_presenter_shutdown(tod_presenter *p)
 tod_rdrv tod_presenter_active(const tod_presenter *p)
 {
   return p->active;
+}
+
+void tod_presenter_set_bloom(tod_presenter *p, bool enabled)
+{
+  p->bloom = enabled;
+}
+
+bool tod_presenter_bloom(const tod_presenter *p)
+{
+  return p->bloom;
 }
 
 void tod_presenter_set_display(tod_presenter *p, tod_display_mode mode)
@@ -447,7 +462,86 @@ static int draw_frame(tod_presenter *p, SDL_Texture *tex, int w, int h)
     return -1;
   }
 
-  if (p->mode == TOD_DISP_CRT && draw_crt_overlay(p, w, h) != 0)
+  return 0;
+}
+
+static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
+                              int w, int h, size_t stride)
+{
+  int bw = w >= 8 ? w / 8 : 1, bh = h >= 8 ? h / 8 : 1;
+  if (!p->bloom_tex || p->bloom_w != bw || p->bloom_h != bh) {
+    if ((size_t)bw > SIZE_MAX / 4u / (size_t)bh || bw > INT_MAX / 4)
+      return -1;
+    size_t bytes = (size_t)bw * (size_t)bh * 4u;
+    uint8_t *buf = malloc(bytes), *tmp = malloc(bytes);
+    SDL_Texture *tex = SDL_CreateTexture(p->renderer, SDL_PIXELFORMAT_ABGR8888,
+                                         SDL_TEXTUREACCESS_STREAMING, bw, bh);
+    if (!buf || !tmp || !tex || SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_ADD) != 0 ||
+        set_texture_linear(tex, true) != 0) {
+      free(buf);
+      free(tmp);
+      if (tex) SDL_DestroyTexture(tex);
+      return -1;
+    }
+    if (p->bloom_tex) SDL_DestroyTexture(p->bloom_tex);
+    free(p->bloom_buf);
+    free(p->bloom_tmp);
+    p->bloom_tex = tex;
+    p->bloom_buf = buf;
+    p->bloom_tmp = tmp;
+    p->bloom_w = bw;
+    p->bloom_h = bh;
+  }
+  for (int y = 0; y < bh; ++y) {
+    int y0 = y * 8 + 2, y1 = y * 8 + 6;
+    if (y0 >= h) y0 = h - 1;
+    if (y1 >= h) y1 = h - 1;
+    const uint8_t *row0 = rgba + (size_t)y0 * stride;
+    const uint8_t *row1 = rgba + (size_t)y1 * stride;
+    for (int x = 0; x < bw; ++x) {
+      unsigned sum[3] = {0, 0, 0};
+      for (int sx = 0; sx < 2; ++sx) {
+        int xx = x * 8 + (sx ? 6 : 2);
+        if (xx >= w) xx = w - 1;
+        size_t offset = (size_t)xx * 4u;
+        for (int c = 0; c < 3; ++c) sum[c] += row0[offset + (size_t)c] + row1[offset + (size_t)c];
+      }
+      unsigned lum = 0;
+      for (int c = 0; c < 3; ++c) {
+        sum[c] /= 4;
+        if (sum[c] > lum) lum = sum[c];
+      }
+      unsigned excess = lum > 168 ? lum - 168 : 0;
+      unsigned strength = excess * excess * 95u / 7569u;
+      uint8_t *dst = p->bloom_buf + ((size_t)y * (size_t)bw + (size_t)x) * 4u;
+      for (int c = 0; c < 3; ++c) dst[c] = (uint8_t)(sum[c] * strength >> 8);
+      dst[3] = 255;
+    }
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+      int lo = x > 0 ? x - 1 : x;
+      int hi = x + 1 < bw ? x + 1 : x;
+      size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
+      size_t a = ((size_t)y * (size_t)bw + (size_t)lo) * 4u;
+      size_t b = ((size_t)y * (size_t)bw + (size_t)hi) * 4u;
+      for (int c = 0; c < 3; ++c)
+        p->bloom_tmp[mid + (size_t)c] = (uint8_t)((p->bloom_buf[a + (size_t)c] + 2u * p->bloom_buf[mid + (size_t)c] + p->bloom_buf[b + (size_t)c]) >> 2);
+      p->bloom_tmp[mid + 3] = 255;
+    }
+    for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+      int lo = y > 0 ? y - 1 : y;
+      int hi = y + 1 < bh ? y + 1 : y;
+      size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
+      size_t a = ((size_t)lo * (size_t)bw + (size_t)x) * 4u;
+      size_t b = ((size_t)hi * (size_t)bw + (size_t)x) * 4u;
+      for (int c = 0; c < 3; ++c)
+        p->bloom_buf[mid + (size_t)c] = (uint8_t)((p->bloom_tmp[a + (size_t)c] + 2u * p->bloom_tmp[mid + (size_t)c] + p->bloom_tmp[b + (size_t)c]) >> 2);
+      p->bloom_buf[mid + 3] = 255;
+    }
+  }
+  if (SDL_UpdateTexture(p->bloom_tex, NULL, p->bloom_buf, bw * 4) != 0 ||
+      SDL_RenderCopy(p->renderer, p->bloom_tex, NULL, NULL) != 0)
     return -1;
   return 0;
 }
@@ -572,7 +666,9 @@ int tod_presenter_draw_rgba(tod_presenter *p, const uint8_t *rgba,
       SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE) != 0 ||
       SDL_SetRenderDrawColor(r, 0, 0, 0, 255) != 0 ||
       SDL_RenderClear(r) != 0 ||
-      draw_frame(p, tex, w, h) != 0)
+      draw_frame(p, tex, w, h) != 0 ||
+      (p->bloom && draw_bloom_overlay(p, rgba, w, h, stride) != 0) ||
+      (p->mode == TOD_DISP_CRT && draw_crt_overlay(p, w, h) != 0))
     return -1;
   return 0;
 }

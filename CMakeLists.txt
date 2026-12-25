@@ -2,7 +2,7 @@
 # throne-of-darkness port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(todport VERSION 0.4.0 LANGUAGES C)
+project(todport VERSION 0.5.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -74,6 +74,9 @@ set(TOD_COMPONENTS core platform vfs fmt sim ai input ui render audio)
 
 foreach(comp IN LISTS TOD_COMPONENTS)
   add_library(tod_${comp} STATIC src/${comp}/${comp}.c)
+  if(comp STREQUAL "core")
+    target_compile_definitions(tod_core PUBLIC TOD_VERSION="${PROJECT_VERSION}")
+  endif()
   target_include_directories(tod_${comp} PUBLIC src)
 endforeach()
 
@@ -84,7 +87,7 @@ else()
   target_sources(tod_platform PRIVATE src/platform/platform_fs_portable.c)
 endif()
 target_sources(tod_vfs PRIVATE src/vfs/lot.c)
-target_sources(tod_fmt PRIVATE src/fmt/bink.c src/fmt/seq.c src/fmt/xml_bin.c src/fmt/s8.c src/fmt/s8_anim.c src/fmt/world.c)
+target_sources(tod_fmt PRIVATE src/fmt/bink.c src/fmt/bink_video.c src/fmt/bink_audio.c src/fmt/seq.c src/fmt/xml_bin.c src/fmt/s8.c src/fmt/s8_anim.c src/fmt/world.c)
 target_sources(tod_render PRIVATE src/render/canvas.c src/render/world_view.c)
 target_sources(tod_sim PRIVATE src/sim/game.c src/sim/game_save.c src/sim/orig_save.c src/sim/quests.c src/sim/mod_overlay.c src/sim/endgame.c
                               src/sim/spells.c src/sim/services.c)
@@ -116,6 +119,9 @@ if(TOD_HAVE_ARC4RANDOM_BUF)
 endif()
 target_link_libraries(tod_vfs PUBLIC tod_core tod_platform)
 target_link_libraries(tod_fmt PUBLIC tod_core tod_vfs)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tod_fmt PRIVATE m)
+endif()
 target_link_libraries(tod_sim PUBLIC tod_core tod_fmt tod_platform)
 target_link_libraries(tod_ai PUBLIC tod_core tod_sim)
 target_link_libraries(tod_input PUBLIC tod_core tod_platform m)
@@ -123,6 +129,10 @@ target_link_libraries(tod_ui PUBLIC tod_core tod_input)
 # L0-3: render consumes the platform adapters (window handle, logging) and
 # SDL2 for presentation — the scene API itself stays SDL-free (render.h).
 target_link_libraries(tod_render PUBLIC tod_core tod_fmt tod_sim tod_platform ${TOD_SDL2_TARGET})
+target_link_libraries(tod_render PRIVATE Threads::Threads)
+if(NOT WIN32 AND CMAKE_USE_PTHREADS_INIT)
+  target_compile_definitions(tod_render PRIVATE TOD_HAVE_PTHREAD=1)
+endif()
 target_link_libraries(tod_audio PUBLIC tod_core tod_fmt tod_vfs tod_platform ${TOD_SDL2_TARGET})
 target_link_libraries(tod_audio PRIVATE tod_sim)
 if(NOT WIN32)

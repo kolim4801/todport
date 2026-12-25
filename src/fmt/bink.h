@@ -18,7 +18,7 @@ typedef struct {
 bool tod_bink_parse(const uint8_t *buf, size_t len, tod_bink_info *out);
 typedef struct tod_bink_audio_job tod_bink_audio_job;
 tod_bink_audio_job *tod_bink_audio_start(const uint8_t *bik_buf, size_t bik_len);
-/* Returns 0 while extracting, 1 when ready, or -1 on failure or timeout. */
+/* Returns 0 while extracting, 1 when ready, or -1 on failure. */
 int tod_bink_audio_step(tod_bink_audio_job *job);
 /* Transfers ownership of the WAV buffer to the caller. */
 bool tod_bink_audio_take_wav(tod_bink_audio_job *job, uint8_t **out_wav, size_t *out_len);

@@ -304,6 +304,29 @@ static int check_presenter_modes(void)
       goto out_pres;
     }
   }
+  tod_presenter_set_display(&pres, TOD_DISP_SHARP);
+  tod_presenter_set_bloom(&pres, true);
+  if (!tod_presenter_bloom(&pres)) goto out_pres;
+  memset(g_ref, 0, H * STRIDE);
+  for (int y = 288; y < 312; ++y) for (int x = 388; x < 412; ++x) {
+    uint8_t *pixel = g_ref + (size_t)y * STRIDE + (size_t)x * 4;
+    pixel[0] = 255; pixel[1] = 220; pixel[2] = 120;
+  }
+  if (tod_presenter_draw_rgba(&pres, g_ref, W, H, STRIDE) != 0 ||
+      tod_presenter_readback(&pres, g_back, STRIDE) != 0 ||
+      g_back[300 * STRIDE + 382 * 4] == 0) {
+    fprintf(stderr, "FAIL: bloom did not brighten a neighboring pixel\n");
+    goto out_pres;
+  }
+  memset(g_ref, 0, H * STRIDE);
+  if (tod_presenter_draw_rgba(&pres, g_ref, W, H, STRIDE) != 0 ||
+      tod_presenter_readback(&pres, g_back, STRIDE) != 0) goto out_pres;
+  for (size_t i = 0; i < H * STRIDE; i += 4) {
+    if (g_back[i] || g_back[i + 1] || g_back[i + 2]) {
+      fprintf(stderr, "FAIL: bloom brightened a black frame\n");
+      goto out_pres;
+    }
+  }
   rc = 0;
 
 out_pres:

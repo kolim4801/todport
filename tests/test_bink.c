@@ -37,9 +37,25 @@ int main(void) {
     CHECK(pl != NULL);
     uint32_t w, h, frames, num, den; bool dec;
     tod_bink_player_info(pl, &w, &h, &frames, &num, &den, &dec);
-    if (!(w == 640 && h == 480 && frames == 3 && num == 30 && den == 1))
+    if (!(w == 640 && h == 480 && frames == 3 && num == 30 && den == 1 && dec))
         tod_bink_player_close(pl);
-    CHECK(w == 640 && h == 480 && frames == 3 && num == 30 && den == 1);
+    CHECK(w == 640 && h == 480 && frames == 3 && num == 30 && den == 1 && dec);
     tod_bink_player_close(pl);
+    tod_bink_audio_job *job = tod_bink_audio_start(b, sizeof b);
+    CHECK(job != NULL);
+    int status = tod_bink_audio_step(job);
+    tod_bink_audio_close(job);
+    CHECK(status == -1);
+    uint8_t empty[72] = {0};
+    memcpy(empty, "BIKf", 4);
+    put32(empty + 4, 64); put32(empty + 8, 1); put32(empty + 16, 1);
+    put32(empty + 20, 16); put32(empty + 24, 16);
+    put32(empty + 28, 30); put32(empty + 32, 1); put32(empty + 40, 1);
+    put32(empty + 48, 44100); put32(empty + 56, 64); put32(empty + 60, 72);
+    job = tod_bink_audio_start(empty, sizeof empty);
+    CHECK(job != NULL);
+    status = tod_bink_audio_step(job);
+    tod_bink_audio_close(job);
+    CHECK(status == -1);
     return 0;
 }

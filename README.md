@@ -5,6 +5,8 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 ## Features
 
 - Original visual and gameplay parity work, with an 800×600 default and `sharp`, `linear`, `sharp2x`, and `crt` display modes.
+- 60 FPS rendering with sub-tick motion interpolation over the deterministic 30 Hz simulation, colored spell and status point lights, per-zone ambient mood tinting, a 512-particle elemental and ambient VFX pool, grounded contact shadows, smooth cutaway wall fades (`255 ↔ 132`), and GPU selective bloom.
+- Built-in pure-C11 Bink 1 (`BIKb`–`BIKi`) video and RDFT/DCT audio decoding, without an external `ffmpeg` dependency.
 - Shared-screen local co-op for up to four players, controller support, on-screen gamepad and co-op prompts, and touch for menus.
 - Five-element magic, 16 spells, seven-samurai roster, town services, companion tactics, and 12 strategic quests.
 - Native audio with original music and sound effects, environmental reverb, and spatial attenuation.
@@ -71,7 +73,7 @@ Verified side-by-side against `Throne.exe` in its native environment:
 - **Companion Tactics & Boss AI**: `Tactics.xml.bin` supports Aggressive, Neutral, Defensive, and Hold stances and Wedge, Line, Box, and Spread formations. Companions route around walls, kite at range, auto-cast as Wizards, and retreat when injured; bosses have multiple phases. Open Tactics with `T` and cycle formations with `F`.
 - **12 Open-World Strategic Quests**: non-sequential `SQ01`–`SQ12` lead through Dark Warlord Zanshin and NG+ unlock. The `.seq` dialogue parser supports voiced `Quests/Vocals` playback; `Q` opens the Quest Log.
 - **Equipment & Stats**: six paperdoll slots (Weapon, Head, Body, Arms, Legs, Amulet), durability wear and repair, and STR/DEX/level requirements. Allocate five points per level to STR, DEX, VIT, CHA, and KI with `[+]` or `1`–`5` in Stats, subject to XML class caps.
-- **Start Screen & Cinematics**: original `Interface/StartScreen` art and `Music/MenuLoop.mp3`; a Bink 1 (`.bik`) container parser supports synchronized playback via optional system `ffmpeg` on `PATH` and reports its absence cleanly.
+- **Start Screen & Cinematics**: original `Interface/StartScreen` art and `Music/MenuLoop.mp3`; the built-in pure-C11 Bink 1 (`BIKb`–`BIKi`) video and RDFT/DCT audio decoder plays cinematics without external `ffmpeg`. It works natively on Linux x86_64/aarch64, Windows 64-bit, and macOS Apple Silicon and has been verified across all 19/19 retail `.bik` cinematics.
 - **Original Save Import**: `--import-orig-save PATH` reads text/INI and narrow heuristic binary hero records. Original binary quest and world sections remain unmapped.
 
 ## 1–4 Player Local Couch Co-op
@@ -144,6 +146,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | **`P`** | Toggle **Waystone / Gate Portals** modal |
 | **`F5` / `F9`** | Quick Save (`F5`) · Vault checkpoint commit (`F9`) |
 | **`F1` / `O` / `Esc`** | Toggle Help (`F1`) · Open Options (`O` / `Esc`); `Esc` also closes open modals |
+| **`Ctrl+F11`** | Toggle GPU bloom live |
 
 ## CLI Launch Options (`todport`)
 
@@ -155,6 +158,8 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | `--import-orig-save PATH` | Read-only import of an original `.sav` into native `.todsav`, then exit |
 | `--mute` | Mute audio |
 | `--no-audio` | Disable audio output |
+| `--no-bloom` | Disable GPU bloom |
+| `--bench-fps N` | Benchmark N uncapped rendered frames |
 | `--width N`, `--height N` | Window size (`320..4096`, default **`800×600`**) |
 | `--coop N` | Local shared-screen player count (`1..4`, default `1`) |
 | `--difficulty D` | `base`, `easy`, `medium`, or `hard` (default `base`) |
@@ -183,9 +188,10 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 
 - `30/30` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
 - `30/30` ASan / UBSan / LSan CTest passing (0 memory leaks).
+- Khadas VIM1S live benchmark (Cortex-A35 × 4, Mali-G31 MP2 Panfrost, Wayland `1024×768`): CPU `world_view_render` `6.54 ms` (`152.9 FPS`); live GLES2 `68.7 FPS` (`sharp`/`linear`), `63.7 FPS` (`sharp2x`), and `59.3–59.6 FPS` (`sharp2x`/`crt` with GPU bloom).
 - `./tools/check-clean.sh` clean repository check passing.
 - Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0x4df85a375254f728`, Aklimovich Easy `--smoke-play 600`: `0xaa4965e729834150`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
-- Limits: `.bik` decoding requires optional external `ffmpeg`; the read-only heuristic `.sav` importer leaves original binary quest and world sections unmapped. Co-op is offline and local only, without Battle.net or LAN networking. Throne Patch 1.3.2 beta is archived under `mods/extras/` and unused by the engine.
+- Limits: the read-only heuristic `.sav` importer leaves original binary quest and world sections unmapped. Co-op is offline and local only, without Battle.net or LAN networking. Throne Patch 1.3.2 beta is archived under `mods/extras/` and unused by the engine.
 
 ## Legal Notice
 
@@ -204,6 +210,7 @@ paths resolve against the settings file's directory.
 | `video.display` | `sharp2x` | `sharp`, `linear`, `sharp2x`, or `crt` |
 | `video.scale` | `1` | Window scale (1–8) |
 | `video.vsync` | `1` | Vsync when nonzero |
+| `video.bloom` | `1` | GPU selective bloom when nonzero |
 | `audio.master` | `80` | Master volume (0–100) |
 | `audio.music` | `70` | Music volume (0–100) |
 | `audio.sfx` | `90` | Sound effects volume (0–100) |
@@ -221,7 +228,7 @@ paths resolve against the settings file's directory.
 | `game.profile_dir` | unset | Endgame profile directory; required for hardcore |
 | `game.start_level` | `Citadel1_Shrine` | Starting level name |
 
-F11 toggles fullscreen, Shift+F11 cycles display modes, and F12 saves a
+F11 toggles fullscreen, Shift+F11 cycles display modes, Ctrl+F11 toggles GPU bloom, and F12 saves a
 screenshot. Use `--continue` to resume the autosave when present; `--load`
 takes precedence.
 
@@ -248,7 +255,7 @@ For AddressSanitizer and UndefinedBehaviorSanitizer, configure a separate build 
 | `docs/` | Architecture, plans, and format research |
 | `manifests/` | Game and mod file manifests |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md), and [CREDITS.md](CREDITS.md) for more detail. Full campaign, AI, audio and media parity, and real-device VIM1S validation remain in progress.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md), and [CREDITS.md](CREDITS.md) for more detail. Full campaign, AI, audio and media parity remain in progress.
 
 ## Contributing
 

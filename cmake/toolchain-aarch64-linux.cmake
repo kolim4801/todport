@@ -10,6 +10,7 @@ if(TOD_AARCH64_SYSROOT STREQUAL "")
   message(FATAL_ERROR "Set TOD_AARCH64_SYSROOT to an aarch64 Debian/Ubuntu sysroot containing libSDL2-dev (e.g. made with debootstrap --arch=arm64 + apt install libsdl2-dev)")
 endif()
 set(CMAKE_SYSROOT "${TOD_AARCH64_SYSROOT}")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES TOD_AARCH64_SYSROOT)
 
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

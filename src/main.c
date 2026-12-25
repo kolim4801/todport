@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <SDL.h>
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -51,7 +52,7 @@ typedef struct {
   tod_display_mode display;
   tod_prompts_mode prompts_mode;
   int scale;
-  bool vsync;
+  bool vsync, bloom;
   tod_difficulty difficulty;
   const char *patch3, *mod_dir, *start_level, *profile_dir;
   bool endgame, hardcore, skip_title;
@@ -67,6 +68,7 @@ static void usage(const char *argv0)
          "          [--log-level debug|info|warn|error]\n"
          "  --settings PATH  load an alternative settings INI (default: settings.ini)\n"
          "  --ticks N        headless: run exactly N fixed ticks without a window, exit\n"
+         "  --bench-fps N    benchmark N uncapped rendered frames\n"
          "  --replay N       headless determinism gate: N sim ticks under the seed-\n"
          "                   derived input script, print the FNV-1a/64 state digest\n"
          "  --seed S         replay and play seed, 0..2^64-1 (default 1)\n"
@@ -87,6 +89,7 @@ static void usage(const char *argv0)
          "  --display MODE   playable display: sharp|linear|sharp2x|crt (default sharp2x)\n"
          "  --scale N        playable window scale, clamped to 1..8 (default 1)\n"
          "  --no-vsync       disable vsync for accelerated rendering\n"
+         "  --no-bloom       disable bloom (Ctrl+F11 toggles it)\n"
          "  --mute           mute audio\n"
          "  --no-audio       do not open an audio device\n"
          "  --fullscreen     start in fullscreen mode\n"
@@ -120,6 +123,7 @@ static void apply_settings(const tod_settings *s, launch_opts *opts, uint32_t *t
   v = tod_settings_get_long(s, "video.scale", opts->scale);
   opts->scale = v < 1 ? 1 : (v > 8 ? 8 : (int)v);
   opts->vsync = tod_settings_get_long(s, "video.vsync", 1) != 0;
+  opts->bloom = tod_settings_get_long(s, "video.bloom", 1) != 0;
   v = tod_settings_get_long(s, "audio.master", 80);
   opts->audio_master = v < 0 ? 0 : (v > 100 ? 100 : (int)v);
   v = tod_settings_get_long(s, "audio.music", 70);
@@ -550,6 +554,7 @@ static int play_init(play_session *p, const char *gamedir, const launch_opts *op
     return -1;
   tod_presenter_set_canvas(&p->pres, w, h);
   tod_presenter_set_display(&p->pres, opts->display);
+  tod_presenter_set_bloom(&p->pres, opts->bloom);
   tod_game_set_canvas_size(p->g, w, h);
   if (tod_canvas_init(&p->canvas, w, h))
     return -1;
@@ -1183,6 +1188,44 @@ fail:
   return false;
 }
 
+static int run_bench_fps(const char *gamedir, const launch_opts *opts,
+                         unsigned long long seed, tod_rdrv rdrv, long n_frames)
+{
+  play_session p = {0};
+  int rc = 1;
+  tod_presenter_want_vsync(false);
+  if (play_init(&p, gamedir, opts, seed, rdrv, false)) {
+    tod_log(TOD_LOG_ERROR, "bench-fps: initialization failed");
+    goto done;
+  }
+  tod_ai_attach(p.g);
+  tod_game_cmd cmd = idle;
+  uint64_t start = 0, elapsed = 0;
+  long rendered = 0;
+  for (long frame = -10; frame < n_frames; ++frame) {
+    if (tod_window_pump_events()) break;
+    if (frame == 0) start = tod_now_ns();
+    tod_world_view_render(p.wv, &p.canvas, p.g);
+    if (tod_presenter_present_rgba(&p.pres, p.canvas.rgba, p.canvas.w,
+                                   p.canvas.h, p.canvas.stride)) goto done;
+    if (frame >= 0) ++rendered;
+    if (frame % 2 == 0) {
+      cmd.move_dx = ((frame / 240) % 2 == 0) ? 1 : -1;
+      tod_game_tick(p.g, &cmd);
+    }
+  }
+  if (rendered) elapsed = tod_now_ns() - start;
+  double ms = (double)elapsed / 1000000.0;
+  printf("bench-fps: frames=%ld elapsed_ms=%.2f avg_ms=%.2f fps=%.1f driver=%s\n",
+         rendered, ms, rendered ? ms / (double)rendered : 0.0,
+         elapsed ? (double)rendered * 1000000000.0 / (double)elapsed : 0.0,
+         tod_rdrv_name(tod_presenter_active(&p.pres)));
+  rc = 0;
+done:
+  if (play_shutdown(&p)) rc = 1;
+  return rc;
+}
+
 static int run_playable(const char *gamedir, launch_opts *opts,
                         const char *load_path, const char *quick, const char *autosave,
                         unsigned long long seed, tod_rdrv rdrv, uint32_t tick_hz,
@@ -1278,7 +1321,12 @@ static int run_playable(const char *gamedir, launch_opts *opts,
       bool left = (clicks & 1u) || (!EDGE(RETURN) && (mouse->pressed & ACTION(GAME_PRIMARY)));
       bool lalt = input.key_held[TOD_KEY_LALT] != 0;
       if (EDGE(F11)) {
-        if (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]) {
+        if (SDL_GetModState() & KMOD_CTRL) {
+          opts->bloom = !tod_presenter_bloom(&p.pres);
+          tod_presenter_set_bloom(&p.pres, opts->bloom);
+          persist_ini_setting(settings_path, "video", "bloom", opts->bloom ? "1" : "0");
+          tod_game_push_msg(g, opts->bloom ? "Bloom: On" : "Bloom: Off");
+        } else if (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]) {
           tod_display_mode mode = tod_presenter_display(&p.pres);
           mode = (tod_display_mode)((mode + 1) % TOD_DISP_COUNT);
           tod_presenter_set_display(&p.pres, mode);
@@ -1404,7 +1452,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
               tod_bink_player_info(movie, &wv->movie_w, &wv->movie_h, &wv->movie_total_frames, &movie_fps_num, &movie_fps_den, &movie_decoder);
             if (!movie || !movie_decoder) {
               tod_bink_player_close(movie); movie = NULL;
-              snprintf(wv->movie_title, sizeof wv->movie_title, "Cinematics decoder unavailable (requires ffmpeg on PATH)");
+              snprintf(wv->movie_title, sizeof wv->movie_title, "Unsupported cinematic format");
             } else {
               size_t pixels = (size_t)wv->movie_w * wv->movie_h;
               if (pixels <= (64u * 1024u * 1024u) / 4u) movie_pixels = malloc(pixels * 4u);
@@ -1936,6 +1984,7 @@ finish_input:
       if (vault_transfer)
         memcpy(prev_inv, g->inv, sizeof prev_inv);
       uint32_t transitions = g->transitions;
+      tod_world_view_capture_prev(wv, g);
       tod_game_tick(g, &cmd);
       tod_audio_tick_ambient(&p.audio, g);
       tod_audio_consume_game_events(&p.audio, g);
@@ -1984,6 +2033,8 @@ finish_input:
       wv->prompt_state.connected_pads += input.pads[i].present != 0;
     for (int seat = 0; seat < TOD_SEATS; ++seat)
       wv->prompt_state.seat_owner[seat] = (int8_t)tod_input_seat_owner(&input, seat);
+    float alpha = tc->dt_ns ? (float)tc->accumulator_ns / (float)tc->dt_ns : 1.0f;
+    tod_world_view_set_interp(wv, (wv->show_title || wv->playing_movie || wv->show_options) ? 1.0f : alpha);
     tod_world_view_render(wv, c, g);
     if (screenshot)
       tod_game_push_msg(g, save_screenshot(c) ? "Screenshot saved" : "Screenshot failed");
@@ -2016,12 +2067,13 @@ int main(int argc, char **argv)
   long run_ticks = -1;
   long replay_ticks = -1;
   long smoke_ticks = -1;
+  long bench_fps = 0;
   unsigned long long replay_seed = 1; /* stable default: --replay alone is a gate */
   launch_opts opts = {.coop_players = 1, .display = TOD_DISP_SHARP2X, .scale = 1,
                       .difficulty = TOD_DIFF_BASE, .start_depth = 1,
                       .audio_master = 80, .audio_music = 70, .audio_sfx = 90,
                       .audio_reverb = TOD_AUDIO_REVERB_MODE_AUTO};
-  bool has_endgame_seed = false, no_vsync = false, continue_game = false;
+  bool has_endgame_seed = false, no_vsync = false, no_bloom = false, continue_game = false;
   launch_opts overrides = {.display = TOD_DISP_COUNT, .fullscreen = -1};
   bool has_difficulty_override = false;
   uint32_t tick_hz = TOD_TICK_HZ_PROVISIONAL;
@@ -2034,6 +2086,14 @@ int main(int argc, char **argv)
       run_ticks = strtol(argv[++i], NULL, 10);
       if (run_ticks < 0)
         run_ticks = 0;
+    } else if (strcmp(argv[i], "--bench-fps") == 0 && i + 1 < argc) {
+      char *end;
+      errno = 0;
+      bench_fps = strtol(argv[++i], &end, 10);
+      if (errno || *end || end == argv[i] || bench_fps <= 0) {
+        tod_log(TOD_LOG_ERROR, "--bench-fps requires a positive frame count");
+        return 2;
+      }
     } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
       replay_ticks = strtol(argv[++i], NULL, 10);
       if (replay_ticks < 0)
@@ -2089,6 +2149,8 @@ int main(int argc, char **argv)
       overrides.scale = parse_clamped(argv[++i], 1, 8);
     } else if (strcmp(argv[i], "--no-vsync") == 0) {
       no_vsync = true;
+    } else if (strcmp(argv[i], "--no-bloom") == 0) {
+      no_bloom = true;
     } else if (strcmp(argv[i], "--mute") == 0) {
       overrides.audio_mute = true;
     } else if (strcmp(argv[i], "--no-audio") == 0) {
@@ -2133,6 +2195,7 @@ int main(int argc, char **argv)
             settings_path);
   /* The settings store stays live through the playable and smoke loops. */
   apply_settings(&settings, &opts, &tick_hz);
+  if (no_bloom) opts.bloom = false;
   if (overrides.audio_mute) opts.audio_mute = true;
   opts.no_audio = overrides.no_audio;
   const char *gamedir = apply_game_settings(&settings, settings_path, &opts);
@@ -2224,6 +2287,13 @@ import_done:
   }
 
   tod_rdrv rdrv = parse_driver(tod_settings_get(&settings, "video.driver", "auto"));
+  if (bench_fps > 0) {
+    if (!gamedir || !*gamedir) {
+      tod_log(TOD_LOG_ERROR, "bench-fps: game directory required");
+      return 2;
+    }
+    return run_bench_fps(gamedir, &opts, replay_seed, rdrv, bench_fps);
+  }
   if (smoke_ticks >= 0) {
     if (save_path && *save_path) {
       tod_log(TOD_LOG_ERROR,
