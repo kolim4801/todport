@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 
 #define CHECK(expr) do {                                                      \
     if (!(expr)) {                                                            \
@@ -104,6 +105,52 @@ static int test_render(const tod_game *g)
 
         portal_game = malloc(sizeof *portal_game);
         CHECK(portal_game != NULL);
+        *portal_game = *g;
+        wv->show_stats = true;
+        wv->inv_target_hero = 0;
+        portal_game->party[0].stat_points = 1;
+        {
+            const tod_game_hero *hero = &portal_game->party[0];
+            const char *names[] = {"STR", "DEX", "VIT", "CHA", "KI"};
+            int32_t values[] = {hero->str, hero->dex, hero->vit, hero->charisma, hero->max_ki};
+            int32_t stats_top = (480 - (13 * step + 8)) / 2;
+            int32_t width = tod_font_measure_text(&wv->font, "[+]", 1);
+            for (int i = 0; i < 5; ++i) {
+                char prefix[64];
+                snprintf(prefix, sizeof prefix, "%s: %" PRId32 " ", names[i], values[i]);
+                int32_t x = 110 + 8 + tod_font_measure_text(&wv->font, prefix, 1);
+                int32_t y = stats_top + (4 + i) * step + 4;
+                CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, x, y, &row) == TOD_WV_MOD_OPT_INC);
+                CHECK(row == i + 1);
+                CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, x - 1, y, &row) == TOD_WV_MOD_BG);
+                CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, x + width, y, &row) == TOD_WV_MOD_BG);
+                CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, 450, y, &row) == TOD_WV_MOD_BG);
+            }
+        }
+        wv->ui.stats_bg.rgba = &dummy_ui;
+        wv->ui.btn_cancel_r.rgba = &dummy_ui;
+        wv->inv_target_hero = 0;
+        portal_game->party[0].stat_points = 1;
+        {
+            const int ys[] = {140, 197, 254, 303};
+            const int rows[] = {1, 2, 3, 5};
+            for (size_t i = 0; i < sizeof ys / sizeof ys[0]; ++i) {
+                CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, 142, ys[i], &row) == TOD_WV_MOD_OPT_INC);
+                CHECK(row == rows[i]);
+            }
+            char prefix[64];
+            snprintf(prefix, sizeof prefix, "CHA: %" PRId32 " ", portal_game->party[0].charisma);
+            int x = 100 + tod_font_measure_text(&wv->font, prefix, 1);
+            CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, x, 330, &row) == TOD_WV_MOD_OPT_INC);
+            CHECK(row == 4);
+            portal_game->party[0].stat_points = 0;
+            CHECK(tod_world_view_modal_hit(wv, portal_game, 800, 600, x, 330, &row) == TOD_WV_MOD_BG);
+            CHECK(row == -1);
+        }
+        wv->show_stats = false;
+        wv->ui.stats_bg.rgba = NULL;
+        wv->ui.btn_cancel_r.rgba = NULL;
+
         *portal_game = *g;
         portal_game->gate_count = 7;
         wv->show_portals = true;

@@ -56,6 +56,7 @@ typedef struct {
 
 typedef struct {
     bool loaded;
+    tod_s8_image title_bg, title_logo;
     tod_s8_image hud_bg;
     tod_s8_image life_orb[4];
     tod_s8_image mana_orb[4];
@@ -142,9 +143,9 @@ typedef enum {
 enum { TOD_WV_SAVE_SLOTS = 5 };
 enum {
     TOD_OPT_DISPLAY = 0, TOD_OPT_FULLSCREEN, TOD_OPT_VSYNC,
-    TOD_OPT_MASTER, TOD_OPT_MUSIC, TOD_OPT_SFX, TOD_OPT_MUTE, TOD_OPT_PROMPTS,
-    TOD_OPT_SLOT_BASE = 8, TOD_OPT_RESUME = 13, TOD_OPT_QUIT = 14,
-    TOD_OPT_ROW_COUNT = 15
+    TOD_OPT_MASTER, TOD_OPT_MUSIC, TOD_OPT_SFX, TOD_OPT_MUTE, TOD_OPT_REVERB, TOD_OPT_PROMPTS,
+    TOD_OPT_SLOT_BASE = 9, TOD_OPT_RESUME = 14, TOD_OPT_QUIT = 15,
+    TOD_OPT_ROW_COUNT = 16
 };
 
 typedef enum {
@@ -164,6 +165,7 @@ typedef struct {
     int music_vol;
     int sfx_vol;
     bool muted;
+    int reverb_mode;
     tod_prompts_mode prompts_mode;
     bool hardcore_locked;
     tod_wv_save_slot_info slots[TOD_WV_SAVE_SLOTS];
@@ -192,9 +194,24 @@ typedef struct {
     size_t frame_bytes;
     tod_wv_char_entry chars[TOD_WV_MAX_CHAR_CACHE];
     uint64_t use_seq;
+    bool show_title;
+    uint8_t title_view;
+    int8_t title_cursor;
+    uint8_t selected_diff;
+    char movie_paths[20][96];
+    size_t movie_count;
+    bool playing_movie;
+    char movie_title[64];
+    uint32_t movie_frame, movie_total_frames, movie_w, movie_h;
+    const uint8_t *movie_rgba;
     bool show_help, show_inv, show_portals, show_stash, show_cube, show_codex;
+    uint8_t show_service;
+    int8_t service_cursor;
     bool show_stats, show_taskbar, show_map;
-    bool show_options;
+    bool show_options, show_spells, show_quests;
+    bool show_tactics;
+    int8_t tactics_cursor;
+    int8_t spell_cursor;
     int8_t options_cursor;
     tod_wv_options_state opt_state;
     tod_wv_prompt_state prompt_state;
@@ -208,6 +225,7 @@ typedef struct {
     bool has_automap;
 } tod_world_view;
 
+int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, int32_t mx, int32_t my);
 int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs);
 void tod_world_view_shutdown(tod_world_view *wv);
 void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_game *g);

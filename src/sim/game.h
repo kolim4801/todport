@@ -9,7 +9,10 @@
 #include "fmt/s8_anim.h"
 #include "fmt/world.h"
 #include "sim/endgame.h"
+#include "sim/quests.h"
 #include "sim/sim.h"
+#include "sim/spells.h"
+#include "sim/services.h"
 #include "vfs/vfs.h"
 
 enum {
@@ -44,7 +47,8 @@ typedef enum {
     TOD_AUD_EV_DOOR,
     TOD_AUD_EV_PORTAL,
     TOD_AUD_EV_LEVEL_UP,
-    TOD_AUD_EV_CUBE
+    TOD_AUD_EV_CUBE,
+    TOD_AUD_EV_SPELL
 } tod_game_audio_kind;
 
 typedef struct {
@@ -52,6 +56,7 @@ typedef struct {
     char actor_id[64];
     uint8_t armor_tier;
     uint8_t weapon_slot;
+    uint8_t spell_id, element;
     int32_t world_x;
     int32_t world_y;
 } tod_game_audio_ev;
@@ -67,6 +72,11 @@ typedef enum tod_loot_kind {
     TOD_LOOT_WAYSTONE = 7,
     TOD_LOOT_UBER_FRAGMENT = 8
 } tod_loot_kind;
+
+typedef enum { TOD_SLOT_WEAPON = 0, TOD_SLOT_HEAD, TOD_SLOT_BODY, TOD_SLOT_ARMS,
+               TOD_SLOT_LEGS, TOD_SLOT_AMULET, TOD_EQUIP_SLOT_COUNT } tod_equip_slot;
+typedef enum { TOD_STAT_NONE = 0, TOD_STAT_STR = 1, TOD_STAT_DEX = 2,
+               TOD_STAT_VIT = 3, TOD_STAT_CHA = 4, TOD_STAT_KI = 5 } tod_stat_kind;
 
 typedef struct tod_game_waypoint {
     int32_t x, y;
@@ -87,8 +97,14 @@ typedef struct tod_game_hero {
     uint16_t hit_stun;
     int32_t hp, max_hp, ki, max_ki;
     int32_t str, dex, vit, level, xp, next_xp;
+    int32_t charisma, str_max, dex_max, vit_max, cha_max, ki_max_cap;
+    uint16_t stat_points;
+    uint8_t wear_atk_ctr, wear_def_ctr;
+    int32_t gear_dmg_applied, gear_arm_applied;
+    int32_t base_weapon_min, base_weapon_max, base_armor_def;
     int32_t weapon_min, weapon_max, armor_def, speed_px, range_px;
     tod_weapon_class weapon_class;
+    tod_weapon_class base_weapon_class;
     uint8_t armor_tier;
     uint8_t weapon_slot;
     bool is_ranged;
@@ -96,7 +112,15 @@ typedef struct tod_game_hero {
     int32_t target_actor;
     uint16_t attack_hit_frame;
     bool attack_did_hit;
+    uint8_t spell_lvl[TOD_SPELL_COUNT], selected_spell, spell_points;
+    uint16_t spell_cd;
+    tod_status_effects status;
 } tod_game_hero;
+
+typedef enum { TOD_STANCE_AGGRESSIVE = 0, TOD_STANCE_NEUTRAL, TOD_STANCE_DEFENSIVE, TOD_STANCE_HOLD, TOD_STANCE_COUNT } tod_ai_stance;
+typedef enum { TOD_FORM_WEDGE = 0, TOD_FORM_LINE, TOD_FORM_BOX, TOD_FORM_SPREAD, TOD_FORM_COUNT } tod_ai_formation;
+typedef struct { int32_t max_follow_px, max_enemy_px; uint8_t injured_hp_pct, min_mana_pct; } tod_tactic_params;
+typedef struct { tod_ai_stance stance; tod_ai_formation formation; tod_tactic_params params[TOD_STANCE_COUNT]; bool tactics_loaded; } tod_ai_state;
 
 typedef struct tod_game_actor {
     bool active, alive, hostile;
@@ -113,8 +137,10 @@ typedef struct tod_game_actor {
     bool attack_did_hit;
     uint32_t xp_reward;
     uint32_t affix_mask;
-    uint8_t elite_tier;
+    uint8_t elite_tier, boss_phase;
     char affix_label[48];
+    tod_status_effects status;
+    uint16_t spell_cd;
 } tod_game_actor;
 
 typedef struct tod_game_proj {
@@ -123,6 +149,10 @@ typedef struct tod_game_proj {
     int32_t damage;
     uint16_t ttl;
     uint8_t owner_hero;
+    uint8_t element, spell_id;
+    uint16_t aoe_radius, burn_ticks, freeze_ticks, shock_ticks;
+    int16_t knockback_px;
+    uint8_t chains_left;
 } tod_game_proj;
 
 typedef struct tod_game_loot {
@@ -132,6 +162,8 @@ typedef struct tod_game_loot {
     int32_t amount;
     int32_t value;
     int32_t bonus_dmg, bonus_arm;
+    uint8_t equip_slot;
+    int16_t req_str, req_dex, req_level;
     char name[48];
     tod_item_rarity rarity;
     uint32_t waystone_depth;
@@ -144,7 +176,10 @@ typedef struct tod_game_item {
     tod_loot_kind kind;
     char name[48];
     int32_t bonus_dmg, bonus_arm, potency, value;
-    int8_t equipped_by; /* -1 in bag, 0..3 if equipped */
+    uint8_t equip_slot;
+    int16_t req_str, req_dex, req_level;
+    int8_t equipped_by; /* -1 in bag, 0..6 if equipped */
+    uint16_t durability, max_durability;
     tod_item_rarity rarity;
     uint32_t waystone_depth;
     uint8_t codex_id;
@@ -158,6 +193,7 @@ typedef struct tod_game_gate {
 } tod_game_gate;
 
 typedef struct tod_game_cmd {
+    bool dismiss_dialogue;
     int8_t move_dx, move_dy; /* -1..1 */
     bool click_world;
     int32_t click_world_x, click_world_y;
@@ -173,7 +209,18 @@ typedef struct tod_game_cmd {
     int8_t cube_recipe; /* 0 = none, 1..4 = tod_cube_recipe + 1 */
     int8_t stash_transfer_idx, inv_to_stash_idx; /* 0 = none, 1..max = slot + 1 */
     bool reset_world_pressed, toggle_loot_highlight;
+    bool cast_spell;
+    uint8_t cast_spell_id; /* 0 = selected_spell, 1..TOD_SPELL_COUNT = spell ID + 1 */
+    int32_t cast_target_x, cast_target_y;
+    uint8_t service_op, service_arg0, service_arg1;
+    uint8_t set_stance, set_formation;
+    uint8_t upgrade_spell_id, select_spell_id; /* 0 = none, 1..TOD_SPELL_COUNT = spell ID + 1 */
+    uint8_t spend_stat, spend_stat_hero;
 } tod_game_cmd;
+
+#define TOD_GAME_CMD_IDLE { \
+    .select_hero = -1, .equip_inv_idx = -1, .teleport_gate_idx = -1 \
+}
 
 typedef struct tod_game_level_state {
     bool used;
@@ -190,6 +237,9 @@ typedef struct tod_game_level_state {
 } tod_game_level_state;
 
 typedef struct tod_game {
+    tod_quest_state quests;
+    tod_ai_state ai;
+    void (*ai_hook)(struct tod_game *g);
     uint64_t tick;
     tod_rng rng;
     int32_t canvas_w, canvas_h;
@@ -206,6 +256,7 @@ typedef struct tod_game {
     int64_t cam_x, cam_y; /* world pixels */
     tod_coop_state coop;
     tod_game_hero party[TOD_GAME_PARTY];
+    tod_game_hero reserves[TOD_GAME_RESERVES];
     uint8_t active_hero;
     tod_game_actor actors[TOD_GAME_MAX_ACTORS];
     size_t actor_count;
@@ -245,6 +296,7 @@ typedef struct tod_game {
     /* Transient FIFO. Readers drain it with tod_game_clear_audio_events(). */
     tod_game_audio_ev audio_events[TOD_GAME_AUDIO_MAX];
     uint8_t audio_event_count;
+    tod_spell_catalog spells;
 } tod_game;
 
 void tod_game_clear_audio_events(tod_game *g);
@@ -271,6 +323,21 @@ int tod_game_change_level(tod_game *g, const char *level_name,
                           const char *point_name);
 
 void tod_game_tick(tod_game *g, const tod_game_cmd *cmd);
+bool tod_game_spend_stat_point(tod_game *g, size_t hero_idx, tod_stat_kind stat);
+void tod_game_recompute_hero_gear(tod_game *g, size_t roster_idx);
+const char *tod_equip_slot_name(uint8_t slot);
+void tod_game_damage_actor_elem(tod_game *g, size_t hero_idx, size_t actor_idx,
+                                int32_t dmg, tod_element elem);
+
+/* Shared fixed-point geometry and combat hooks for the simulation. */
+uint32_t tod_game_dist_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2);
+bool tod_game_step_pos(const tod_game *g, int64_t *x, int64_t *y, int64_t dx, int64_t dy);
+bool tod_game_segment_open(const tod_game *g, int64_t x1, int64_t y1, int64_t x2, int64_t y2);
+void tod_game_knockback_actor(const tod_game *g, tod_game_actor *a,
+                              int64_t source_x, int64_t source_y, int32_t distance);
+void tod_game_spell_audio(tod_game *g, const tod_game_hero *h, const tod_spell_def *d);
+int32_t tod_game_resist_damage(const tod_status_effects *status, tod_element elem, int32_t dmg);
+void tod_game_damage_hero_elem(tod_game *g, tod_game_hero *h, int32_t dmg, tod_element elem);
 bool tod_game_world_blocked(const tod_game *g, int32_t px, int32_t py);
 int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
                        int32_t tx, int32_t ty, tod_game_waypoint *out_pts,

@@ -51,6 +51,11 @@ static uint32_t dist_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2)
                                                (int64_t)px(y1) - px(y2)));
 }
 
+uint32_t tod_game_dist_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2)
+{
+    return dist_px(x1, y1, x2, y2);
+}
+
 static unsigned char lower_ascii(unsigned char c)
 {
     return c >= 'A' && c <= 'Z' ? (unsigned char)(c + 'a' - 'A') : c;
@@ -109,6 +114,16 @@ static void push_audio_event(tod_game *g, tod_game_audio_kind kind, const char *
     copy_text(ev->actor_id, sizeof ev->actor_id, actor_id);
 }
 
+void tod_game_spell_audio(tod_game *g, const tod_game_hero *h, const tod_spell_def *d)
+{
+    size_t n = g->audio_event_count;
+    push_audio_event(g, TOD_AUD_EV_SPELL, h->id, h->armor_tier, h->weapon_slot, px(h->x), px(h->y));
+    if (g->audio_event_count != n) {
+        g->audio_events[n].spell_id = (uint8_t)d->id;
+        g->audio_events[n].element = (uint8_t)d->element;
+    }
+}
+
 static void push_hero_audio(tod_game *g, tod_game_audio_kind kind, const tod_game_hero *h)
 {
     push_audio_event(g, kind, h->id, h->armor_tier, h->weapon_slot, px(h->x), px(h->y));
@@ -157,6 +172,8 @@ void tod_game_item_from_record(const tod_endgame_item_record *in, tod_game_item 
         return;
     out->occupied = true;
     out->kind = (tod_loot_kind)in->kind;
+    if (out->kind >= TOD_LOOT_SWORD && out->kind <= TOD_LOOT_ARMOR)
+        out->durability = out->max_durability = 100;
     out->rarity = in->rarity;
     out->bonus_dmg = in->bonus_dmg;
     out->bonus_arm = in->bonus_arm;
@@ -203,6 +220,7 @@ typedef struct {
     int32_t vit, str, dex, speed, min, max;
     uint16_t frame;
     bool hostile;
+    int32_t charisma, str_max, dex_max, vit_max, cha_max, ki_max_cap;
 } char_stats;
 
 static void read_character(const tod_xml_doc *doc, char_stats *s,
@@ -220,6 +238,12 @@ static void read_character(const tod_xml_doc *doc, char_stats *s,
     s->vit = number(doc, stats, "Vitality", s->vit, 0, 100000);
     s->str = number(doc, stats, "Strength", s->str, 0, 100000);
     s->dex = number(doc, stats, "Dexterity", s->dex, 0, 100000);
+    s->charisma = number(doc, stats, "Charisma", s->charisma, 0, 100000);
+    s->str_max = number(doc, stats, "StrengthMax", s->str_max, 1, 1000000);
+    s->dex_max = number(doc, stats, "DexterityMax", s->dex_max, 1, 1000000);
+    s->vit_max = number(doc, stats, "VitalityMax", s->vit_max, 1, 1000000);
+    s->cha_max = number(doc, stats, "CharismaMax", s->cha_max, 1, 1000000);
+    s->ki_max_cap = number(doc, stats, "KiMax", s->ki_max_cap, 1, 1000000);
     s->speed = number(doc, stats, "RunSpeed", s->speed, 1, 64);
     s->min = number(doc, damage, "Min", s->min, 0, 1000000);
     s->max = number(doc, damage, "Max", s->max, 0, 1000000);
@@ -238,6 +262,78 @@ static void update_weapon(tod_game_hero *h)
     (void)tod_anim_samurai_weapon_slot(h->id, h->weapon_class, &h->weapon_slot);
 }
 
+const char *tod_equip_slot_name(uint8_t slot)
+{
+    static const char *const names[] = {"Weapon", "Head", "Body", "Arms", "Legs", "Amulet"};
+    return slot < TOD_EQUIP_SLOT_COUNT ? names[slot] : "Unknown";
+}
+
+static uint8_t item_effective_slot(const tod_game_item *it)
+{
+    if (it->kind == TOD_LOOT_SWORD || it->kind == TOD_LOOT_BOW)
+        return TOD_SLOT_WEAPON;
+    if (it->kind == TOD_LOOT_ARMOR)
+        return it->equip_slot >= TOD_SLOT_HEAD && it->equip_slot < TOD_EQUIP_SLOT_COUNT ?
+               it->equip_slot : TOD_SLOT_BODY;
+    return TOD_EQUIP_SLOT_COUNT;
+}
+
+void tod_game_recompute_hero_gear(tod_game *g, size_t roster_idx)
+{
+    if (!g || roster_idx >= TOD_GAME_ROSTER_MAX) return;
+    tod_game_hero *h = roster_idx < TOD_GAME_PARTY ? &g->party[roster_idx] :
+                       &g->reserves[roster_idx - TOD_GAME_PARTY];
+    h->weapon_class = h->base_weapon_class;
+    int64_t dmg = 0, arm = 0;
+    for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i) {
+        const tod_game_item *it = &g->inv[i];
+        if (!it->occupied || it->equipped_by != (int8_t)roster_idx) continue;
+        bool broken = it->max_durability && !it->durability;
+        uint8_t slot = item_effective_slot(it);
+        dmg += broken ? it->bonus_dmg / 2 : it->bonus_dmg;
+        arm += broken ? it->bonus_arm / 2 : it->bonus_arm;
+        if (slot == TOD_SLOT_WEAPON) {
+            h->weapon_class = it->kind == TOD_LOOT_BOW ? TOD_WEAPON_BOW : TOD_WEAPON_SWORD;
+        }
+    }
+    h->weapon_min = add_stat(h->base_weapon_min, dmg);
+    h->weapon_max = add_stat(h->base_weapon_max, dmg);
+    h->armor_def = add_stat(h->base_armor_def, arm);
+    h->gear_dmg_applied = (int32_t)clamp64(dmg, -1000000, 1000000);
+    h->gear_arm_applied = (int32_t)clamp64(arm, -1000000, 1000000);
+    update_weapon(h);
+}
+
+bool tod_game_spend_stat_point(tod_game *g, size_t hero_idx, tod_stat_kind stat)
+{
+    if (!g || hero_idx >= TOD_GAME_PARTY) return false;
+    tod_game_hero *h = &g->party[hero_idx];
+    if (!h->alive || !h->stat_points) return false;
+    switch (stat) {
+    case TOD_STAT_STR:
+        if (h->str >= h->str_max) return false;
+        h->base_weapon_min = add_stat(h->base_weapon_min, (h->str + 1) / 12 - h->str / 12);
+        h->base_weapon_max = add_stat(h->base_weapon_max, (h->str + 1) / 10 - h->str / 10);
+        ++h->str; break;
+    case TOD_STAT_DEX: if (h->dex >= h->dex_max) return false; ++h->dex; break;
+    case TOD_STAT_VIT:
+        if (h->vit >= h->vit_max || h->max_hp > 999992) return false;
+        h->base_armor_def = add_stat(h->base_armor_def, (h->vit + 1) / 8 - h->vit / 8);
+        ++h->vit; h->max_hp += 8; h->hp += 8; break;
+    case TOD_STAT_CHA: if (h->charisma >= h->cha_max) return false; ++h->charisma; break;
+    case TOD_STAT_KI: {
+        if (h->max_ki >= h->ki_max_cap) return false;
+        int32_t gain = h->ki_max_cap - h->max_ki;
+        if (gain > 6) gain = 6;
+        h->max_ki += gain; h->ki += gain; break;
+    }
+    default: return false;
+    }
+    --h->stat_points;
+    tod_game_recompute_hero_gear(g, hero_idx);
+    return true;
+}
+
 static void init_party(tod_game *g, uint64_t seed, int32_t w, int32_t h)
 {
     static const char *const ids[] = {"Leader", "Swordsman", "Archer", "Wizard"};
@@ -247,7 +343,8 @@ static void init_party(tod_game *g, uint64_t seed, int32_t w, int32_t h)
     tod_xml_doc *defaults = load_xml(g, "Config/Characters/Defaults/DefaultPC.xml.bin");
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
         tod_game_hero *hero = &g->party[i];
-        char_stats stats = {20, 20, 20, i == 1 ? 7 : 6, 12, 20, 6, true};
+        char_stats stats = {20, 20, 20, i == 1 ? 7 : 6, 12, 20, 6, true,
+                            25, 150, 150, 150, 150, 500};
         copy_text(hero->id, sizeof hero->id, ids[i]);
         copy_text(hero->display_name, sizeof hero->display_name, ids[i]);
         read_character(defaults, &stats, NULL, 0);
@@ -257,6 +354,9 @@ static void init_party(tod_game *g, uint64_t seed, int32_t w, int32_t h)
         hero->vit = stats.vit;
         hero->str = stats.str;
         hero->dex = stats.dex;
+        hero->charisma = stats.charisma; hero->str_max = stats.str_max;
+        hero->dex_max = stats.dex_max; hero->vit_max = stats.vit_max;
+        hero->cha_max = stats.cha_max; hero->ki_max_cap = stats.ki_max_cap;
         hero->hp = hero->max_hp = (int32_t)clamp64((int64_t)stats.vit * 3 + 120, 1, 1000000);
         hero->ki = hero->max_ki = (int32_t)clamp64((int64_t)stats.dex + 80, 0, 1000000);
         hero->weapon_min = (int32_t)clamp64((int64_t)stats.min + (i == 2 ? 8 : 10) +
@@ -265,23 +365,28 @@ static void init_party(tod_game *g, uint64_t seed, int32_t w, int32_t h)
                                            (i == 2 ? 12 : 14) + hero->str / 10, 0, 1000000);
         hero->speed_px = (int32_t)clamp64(stats.speed / 2, 5, 9);
         hero->armor_def = 5;
+        hero->base_weapon_min = hero->weapon_min; hero->base_weapon_max = hero->weapon_max;
+        hero->base_armor_def = hero->armor_def;
         hero->alive = true;
         hero->level = 1;
         hero->next_xp = 100;
         hero->attack_hit_frame = 6;
         hero->target_actor = -1;
         hero->weapon_class = i == 2 ? TOD_WEAPON_BOW : TOD_WEAPON_SWORD;
+        hero->base_weapon_class = hero->weapon_class;
         update_weapon(hero);
+        tod_spells_init_hero(hero);
     }
     tod_xml_doc_free(defaults);
+    tod_services_init_reserves(g);
     g->selected_actor = -1;
     g->gold = 150;
     g->health_potions = 3;
     g->ki_potions = 2;
     g->inv[0] = (tod_game_item){.occupied = true, .kind = TOD_LOOT_SWORD,
-                                .name = "Steel Katana +6", .bonus_dmg = 6, .equipped_by = -1};
+                                .durability = 100, .max_durability = 100, .name = "Steel Katana +6", .bonus_dmg = 6, .equipped_by = -1};
     g->inv[1] = (tod_game_item){.occupied = true, .kind = TOD_LOOT_ARMOR,
-                                .name = "Ashigaru Lacquer +8", .bonus_arm = 8, .equipped_by = -1};
+                                .equip_slot = TOD_SLOT_BODY, .durability = 100, .max_durability = 100, .name = "Ashigaru Lacquer +8", .bonus_arm = 8, .equipped_by = -1};
     for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
         item_set_codex_defaults(&g->inv[i]);
 }
@@ -375,7 +480,8 @@ static void spawn_actor(tod_game *g, const char *id, int32_t x, int32_t y)
     copy_text(a->display_name, sizeof a->display_name, id);
     bool ranged = ci_contains(id, "archer") ||
                   ci_contains(id, "priestess") || ci_contains(id, "wizard");
-    char_stats stats = {20, 0, 0, 3, 5, 10, 7, !ci_eq(id, "DaimyoMori")};
+    char_stats stats = {20, 0, 0, 3, 5, 10, 7, !ci_eq(id, "DaimyoMori"),
+                        25, 150, 150, 150, 150, 500};
     tod_xml_doc *doc = load_character(g, id);
     read_character(doc, &stats, a->display_name, sizeof a->display_name);
     tod_xml_doc_free(doc);
@@ -1050,6 +1156,8 @@ int tod_game_change_level(tod_game *g, const char *level_name, const char *point
     }
 
     int rc = change_level(g, level_name, point_name, !was_in_dungeon);
+    if (rc == 0)
+        tod_quests_on_level_enter(g, g->level_name);
     if (rc != 0 && was_in_dungeon) {
         g->in_procedural_dungeon = true;
         g->dungeon_depth = old_depth;
@@ -1068,11 +1176,24 @@ static void spawn_synthetic_actors(tod_game *g)
     spawn_actor(g, "Oni", 920, 460);
 }
 
+static void init_ai(tod_game *g)
+{
+    g->ai.stance = TOD_STANCE_NEUTRAL;
+    g->ai.formation = TOD_FORM_WEDGE;
+    g->ai.params[TOD_STANCE_AGGRESSIVE] = (tod_tactic_params){320, 300, 25, 20};
+    g->ai.params[TOD_STANCE_NEUTRAL] = (tod_tactic_params){240, 200, 35, 30};
+    g->ai.params[TOD_STANCE_DEFENSIVE] = (tod_tactic_params){160, 120, 50, 40};
+    g->ai.params[TOD_STANCE_HOLD] = (tod_tactic_params){0, 360, 35, 30};
+}
+
 void tod_game_init_synthetic(tod_game *g, uint64_t seed, int32_t canvas_w, int32_t canvas_h)
 {
     if (!g)
         return;
     *g = (tod_game){0};
+    tod_quests_init(&g->quests);
+    init_ai(g);
+    tod_spells_init_defaults(&g->spells);
     init_party(g, seed, canvas_w, canvas_h);
     copy_text(g->level_name, sizeof g->level_name, "SyntheticField");
     copy_text(g->display_name, sizeof g->display_name, "Synthetic Test Field");
@@ -1091,6 +1212,10 @@ int tod_game_init_vfs(tod_game *g, const tod_vfs *vfs, const char *start_level,
     if (!g || !vfs)
         return -1;
     *g = (tod_game){0};
+    tod_quests_init(&g->quests);
+    init_ai(g);
+    tod_spells_init_defaults(&g->spells);
+    tod_spells_load_vfs(&g->spells, vfs);
     g->vfs = vfs;
     g->has_vfs = true;
     if (tod_world_ini_load_vfs(vfs, "World/world.ini", &g->world_ini) == TOD_WORLD_OK) {
@@ -1147,7 +1272,12 @@ static bool segment_step_open(const tod_game *g, int64_t fx, int64_t fy, int64_t
     return true;
 }
 
-static bool step_pos(const tod_game *g, int64_t *x, int64_t *y, int64_t dx, int64_t dy)
+bool tod_game_segment_open(const tod_game *g, int64_t x1, int64_t y1, int64_t x2, int64_t y2)
+{
+    return segment_step_open(g, x1, y1, x2, y2);
+}
+
+bool tod_game_step_pos(const tod_game *g, int64_t *x, int64_t *y, int64_t dx, int64_t dy)
 {
     int64_t nx = clamp64(*x + dx, (int64_t)INT32_MIN * FP, (int64_t)INT32_MAX * FP);
     int64_t ny = clamp64(*y + dy, (int64_t)INT32_MIN * FP, (int64_t)INT32_MAX * FP);
@@ -1185,6 +1315,20 @@ static bool step_pos(const tod_game *g, int64_t *x, int64_t *y, int64_t dx, int6
         }
     }
     return false;
+}
+
+void tod_game_knockback_actor(const tod_game *g, tod_game_actor *a, int64_t sx, int64_t sy, int32_t distance)
+{
+    int64_t dx = (int64_t)px(a->x) - px(sx), dy = (int64_t)px(a->y) - px(sy);
+    uint64_t len = isqrt_u64(squared_distance(dx, dy));
+    if (!len || distance <= 0) return;
+    int64_t ox = a->x, oy = a->y;
+    for (int64_t i = 1; i <= distance; ++i) {
+        int64_t nx = clamp64(ox + (dx * FP / (int64_t)len) * i, (int64_t)INT32_MIN * FP, (int64_t)INT32_MAX * FP);
+        int64_t ny = clamp64(oy + (dy * FP / (int64_t)len) * i, (int64_t)INT32_MIN * FP, (int64_t)INT32_MAX * FP);
+        if (!segment_step_open(g, a->x, a->y, nx, ny)) break;
+        a->x = nx; a->y = ny;
+    }
 }
 
 static int load_endgame_level(tod_game *g, const char *level, const char *point,
@@ -1381,11 +1525,60 @@ static void enrich_loot(tod_game *g, tod_game_loot *loot, bool boss)
     loot->amount = 1;
 }
 
-static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t dmg)
+int32_t tod_game_resist_damage(const tod_status_effects *status, tod_element elem, int32_t dmg)
+{
+    if (dmg <= 0) return 0;
+    int32_t resist = elem >= 0 && elem < TOD_ELEM_COUNT ? status->resist[elem] : 0;
+    resist = (int32_t)clamp64(resist, -50, 75);
+    int64_t value = (int64_t)dmg * (100 - resist) / 100;
+    if (status->shock_ticks && elem != TOD_ELEM_PHYSICAL) value = value * 125 / 100;
+    return (int32_t)clamp64(value, 1, INT32_MAX);
+}
+
+void tod_game_damage_hero_elem(tod_game *g, tod_game_hero *h, int32_t dmg, tod_element elem)
+{
+    tod_status_effects status = h->status;
+    size_t owner = TOD_GAME_ROSTER_MAX;
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) if (h == &g->party[i]) owner = i;
+    for (size_t i = 0; i < TOD_GAME_RESERVES; ++i) if (h == &g->reserves[i]) owner = i + TOD_GAME_PARTY;
+    if (owner < TOD_GAME_ROSTER_MAX) {
+        for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i) {
+            tod_game_item *it = &g->inv[i];
+            if (it->occupied && it->equipped_by == (int8_t)owner && item_effective_slot(it) == TOD_SLOT_AMULET &&
+                (!it->max_durability || it->durability))
+                for (size_t e = 1; e < TOD_ELEM_COUNT; ++e)
+                    status.resist[e] = (int8_t)clamp64((int)status.resist[e] + 5, INT8_MIN, INT8_MAX);
+        }
+        if (++h->wear_def_ctr >= 10) {
+            h->wear_def_ctr = 0;
+            bool gear_broken = false;
+            for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i) {
+                tod_game_item *it = &g->inv[i];
+                uint8_t slot = item_effective_slot(it);
+                if (it->occupied && it->equipped_by == (int8_t)owner && slot > TOD_SLOT_WEAPON &&
+                    slot < TOD_EQUIP_SLOT_COUNT && it->durability) {
+                    if (--it->durability == 0) gear_broken = true;
+                }
+            }
+            if (gear_broken) tod_game_recompute_hero_gear(g, owner);
+        }
+    }
+    dmg = tod_game_resist_damage(&status, elem, dmg);
+    if (h->status.shield_ticks && h->status.shield_power > 0) {
+        int32_t absorbed = dmg < h->status.shield_power ? dmg : h->status.shield_power;
+        dmg -= absorbed; h->status.shield_power -= absorbed;
+    }
+    h->hp = add_stat(h->hp, -(int64_t)dmg);
+    h->alive = h->hp > 0;
+}
+
+void tod_game_damage_actor_elem(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t dmg, tod_element elem)
 {
     static const char *const names[] = {"Gold", "Health Potion", "Ki Potion", "Sword", "Bow", "Armor"};
     tod_game_actor *a = &g->actors[actor_idx];
     tod_game_hero *h = &g->party[hero_idx];
+    if (!a->active || !a->alive) return;
+    dmg = tod_game_resist_damage(&a->status, elem, dmg);
     a->hp = add_stat(a->hp, -(int64_t)dmg);
     a->hit_stun = 6;
     a->attack_cd = a->anim_tick = 0;
@@ -1400,19 +1593,30 @@ static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t
     a->anim = TOD_ANIM_DEATH;
     push_actor_audio(g, TOD_AUD_EV_DEATH, a);
     ++g->kills;
+    tod_quests_on_kill_named(g, a->id, a->display_name);
     char msg[96];
     (void)snprintf(msg, sizeof msg, "%s defeated!", a->display_name);
     tod_game_push_msg(g, msg);
     h->xp = add_stat(h->xp, a->xp_reward);
     while (h->next_xp > 0 && h->next_xp < INT32_MAX && h->xp >= h->next_xp) {
         h->level = add_stat(h->level, 1);
+        if (h->spell_points < 99) ++h->spell_points;
+        h->stat_points = h->stat_points > UINT16_MAX - 5 ? UINT16_MAX : (uint16_t)(h->stat_points + 5);
         h->next_xp = add_stat(h->next_xp, (int64_t)h->level * 100);
         h->max_hp = add_stat(h->max_hp, 25);
         h->hp = h->max_hp;
-        h->ki = h->max_ki = add_stat(h->max_ki, 10);
-        h->str = add_stat(h->str, 3);
-        h->weapon_min = add_stat(h->weapon_min, 2);
-        h->weapon_max = add_stat(h->weapon_max, 3);
+        if (h->ki_max_cap <= 0 || h->max_ki < h->ki_max_cap) {
+            h->max_ki = add_stat(h->max_ki, 10);
+            if (h->ki_max_cap > 0 && h->max_ki > h->ki_max_cap) h->max_ki = h->ki_max_cap;
+        }
+        h->ki = h->max_ki;
+        if (h->str_max <= 0 || h->str < h->str_max) {
+            h->str = add_stat(h->str, 3);
+            if (h->str_max > 0 && h->str > h->str_max) h->str = h->str_max;
+        }
+        h->base_weapon_min = add_stat(h->base_weapon_min, 2);
+        h->base_weapon_max = add_stat(h->base_weapon_max, 3);
+        tod_game_recompute_hero_gear(g, (size_t)(h - g->party));
         push_hero_audio(g, TOD_AUD_EV_LEVEL_UP, h);
         (void)snprintf(msg, sizeof msg, "%s reached level %" PRId32 "!",
                        h->display_name, h->level);
@@ -1437,7 +1641,17 @@ static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t
         copy_text(loot->name, sizeof loot->name, names[kind]);
         if (g->endgame_enabled && (a->elite_tier > 0 || g->in_procedural_dungeon))
             enrich_loot(g, loot, a->elite_tier > 1);
+        if (loot->kind == TOD_LOOT_ARMOR) {
+            static const char *const armor_names[] = {"Kabuto Helm", "O-Yoroi Plate", "Kote Bracers", "Suneate Greaves", "Jade Talisman"};
+            loot->equip_slot = (uint8_t)(TOD_SLOT_HEAD + tod_rng_uniform_u64(&g->rng, 5));
+            copy_text(loot->name, sizeof loot->name, armor_names[loot->equip_slot - TOD_SLOT_HEAD]);
+        }
     }
+}
+
+static void damage_actor(tod_game *g, size_t hero_idx, size_t actor_idx, int32_t dmg)
+{
+    tod_game_damage_actor_elem(g, hero_idx, actor_idx, dmg, TOD_ELEM_PHYSICAL);
 }
 
 static int32_t nearest_hostile(const tod_game *g, int64_t x, int64_t y, uint32_t range,
@@ -1492,6 +1706,9 @@ static void pickup_loot(tod_game *g, const tod_game_hero *h)
             }
             *item = (tod_game_item){
                 .occupied = true, .kind = loot->kind, .value = loot->value, .equipped_by = -1,
+                .durability = 100, .max_durability = 100,
+                .equip_slot = loot->equip_slot, .req_str = loot->req_str,
+                .req_dex = loot->req_dex, .req_level = loot->req_level,
                 .bonus_dmg = bonus_dmg, .bonus_arm = bonus_arm, .rarity = loot->rarity,
                 .waystone_depth = loot->waystone_depth, .codex_id = loot->codex_id
             };
@@ -1512,31 +1729,31 @@ static void equip_item(tod_game *g, int idx, uint8_t target)
     if (idx < 0 || idx >= TOD_GAME_INV_MAX)
         return;
     tod_game_item *item = &g->inv[idx];
-    if (!item->occupied || item->kind < TOD_LOOT_SWORD || item->kind > TOD_LOOT_ARMOR ||
-        item->equipped_by >= 0)
+    if (!item->occupied || item->kind < TOD_LOOT_SWORD || item->kind > TOD_LOOT_ARMOR)
         return;
     size_t owner = (target >= 1 && target <= TOD_GAME_PARTY) ? (size_t)(target - 1) : living_actor_owner(g);
     tod_game_hero *h = &g->party[owner];
     if (!h->alive)
         return;
-    bool armor = item->kind == TOD_LOOT_ARMOR;
-    int64_t dmg = item->bonus_dmg, arm = item->bonus_arm;
+    uint8_t slot = item_effective_slot(item);
+    if (slot >= TOD_EQUIP_SLOT_COUNT) return;
+    if (h->str < item->req_str || h->dex < item->req_dex || h->level < item->req_level) {
+        tod_game_push_msg(g, "Requirements not met: STR/DEX/Lv");
+        return;
+    }
+    int8_t prev_owner = item->equipped_by;
     for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i) {
         tod_game_item *old = &g->inv[i];
         if (old->occupied && old->equipped_by == (int8_t)owner &&
-            (old->kind == TOD_LOOT_ARMOR) == armor) {
-            dmg -= old->bonus_dmg;
-            arm -= old->bonus_arm;
+            item_effective_slot(old) == slot) {
             old->equipped_by = -1;
         }
     }
+    item->equip_slot = slot;
     item->equipped_by = (int8_t)owner;
-    h->weapon_min = add_stat(h->weapon_min, dmg);
-    h->weapon_max = add_stat(h->weapon_max, dmg);
-    h->armor_def = add_stat(h->armor_def, arm);
-    if (!armor)
-        h->weapon_class = item->kind == TOD_LOOT_BOW ? TOD_WEAPON_BOW : TOD_WEAPON_SWORD;
-    update_weapon(h);
+    if (prev_owner >= 0 && prev_owner < TOD_GAME_ROSTER_MAX && prev_owner != (int8_t)owner)
+        tod_game_recompute_hero_gear(g, (size_t)prev_owner);
+    tod_game_recompute_hero_gear(g, owner);
     push_hero_audio(g, TOD_AUD_EV_EQUIP, h);
 }
 
@@ -1554,12 +1771,22 @@ static tod_actor_anim move_toward(const tod_game *g, int64_t *x, int64_t *y, uin
     int64_t dx = tx - *x, dy = ty - *y;
     aim_step(&dx, &dy, dist_px(*x, *y, tx, ty), speed);
     *facing = tod_anim_dir8_from_screen_delta(dx, dy, *facing);
-    return step_pos(g, x, y, dx, dy) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
+    return tod_game_step_pos(g, x, y, dx, dy) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
 }
 
 static void hero_strike(tod_game *g, size_t i, int32_t target, uint32_t distance)
 {
-    const tod_game_hero *h = &g->party[i];
+    tod_game_hero *h = &g->party[i];
+    if (++h->wear_atk_ctr >= 8) {
+        h->wear_atk_ctr = 0;
+        for (size_t j = 0; j < TOD_GAME_INV_MAX; ++j) {
+            tod_game_item *it = &g->inv[j];
+            if (it->occupied && it->equipped_by == (int8_t)i && item_effective_slot(it) == TOD_SLOT_WEAPON && it->durability) {
+                if (--it->durability == 0) tod_game_recompute_hero_gear(g, i);
+                break;
+            }
+        }
+    }
     int32_t dmg = roll_range(g, h->weapon_min, h->weapon_max);
     if (!h->is_ranged) {
         if (target >= 0 && (size_t)target < g->actor_count &&
@@ -1588,7 +1815,7 @@ static void hero_strike(tod_game *g, size_t i, int32_t target, uint32_t distance
             dx = dir[0] * stride;
             dy = dir[1] * stride;
         }
-        *p = (tod_game_proj){true, true, h->x, h->y, dx, dy, dmg, 24, (uint8_t)i};
+        *p = (tod_game_proj){.active = true, .from_party = true, .x = h->x, .y = h->y, .vx = dx, .vy = dy, .damage = dmg, .ttl = 24, .owner_hero = (uint8_t)i};
         break;
     }
 }
@@ -1673,7 +1900,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
     const bool manual_attack = !busy && (active ? cmd->attack_pressed : human && cmd->seat_attack[i]);
     if (!busy && !active && human)
         target = -1;
-    if (!busy && !human)
+    if (!busy && !human && !g->ai_hook)
         target = nearest_hostile(g, h->x, h->y, 200, false);
     else if (manual_attack && target < 0 && !h->is_ranged)
         target = nearest_hostile(g, h->x, h->y, (uint32_t)h->range_px, true);
@@ -1704,6 +1931,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
         return;
     }
 
+    if (!human && g->ai_hook) return;
     tod_actor_anim anim = TOD_ANIM_NEUTRAL;
     if (a) {
         if (h->path_idx >= h->path_len || (g->tick & 15u) == 0u) {
@@ -1738,10 +1966,10 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
         int64_t dy = clamp64(active ? cmd->move_dy : cmd->seat_move_dy[i], -1, 1);
         int64_t stride = (int64_t)h->speed_px * (dx && dy ? 46341 : FP);
         h->facing = tod_anim_dir8_from_screen_delta(dx, dy, h->facing);
-        anim = step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
+        anim = tod_game_step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
         if (anim == TOD_ANIM_NEUTRAL && g->level_loaded &&
             open_nearby_emlt(g, h, 28, true))
-            anim = step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
+            anim = tod_game_step_pos(g, &h->x, &h->y, dx * stride, dy * stride) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
     } else if (active && h->has_move_target) {
         bool waypoint = h->path_idx < h->path_len;
         int64_t tx = (int64_t)(waypoint ? h->path[h->path_idx].x : h->target_x) * FP;
@@ -1768,7 +1996,7 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
         return;
 
     tod_game_hero *h = NULL;
-    uint32_t range = 280;
+    uint32_t range = a->status.terror_ticks ? UINT32_MAX : 280;
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
         tod_game_hero *hero = &g->party[i];
         uint32_t d = dist_px(a->x, a->y, hero->x, hero->y);
@@ -1776,6 +2004,15 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
             h = hero;
             range = d;
         }
+    }
+    if (a->status.freeze_ticks) return;
+    if (a->status.terror_ticks) {
+        if (h) {
+            int64_t dx = a->x - h->x, dy = a->y - h->y;
+            uint32_t len = dist_px(a->x, a->y, h->x, h->y);
+            if (len) (void)tod_game_step_pos(g, &a->x, &a->y, dx / (int64_t)len * a->speed_px, dy / (int64_t)len * a->speed_px);
+        }
+        return;
     }
     tod_actor_anim anim = TOD_ANIM_NEUTRAL;
     bool can_strike = h && range <= (uint32_t)a->range_px && segment_step_open(g, a->x, a->y, h->x, h->y);
@@ -1791,8 +2028,12 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
             a->attack_did_hit = true;
             if (can_strike) {
                 int64_t dmg = (int64_t)roll_range(g, a->dmg_min, a->dmg_max) - h->armor_def / 3;
-                h->hp = add_stat(h->hp, -clamp64(dmg, 1, INT32_MAX));
-                if (g->endgame_enabled && (a->affix_mask & TOD_AFFIX_VAMPIRIC) && a->hp < a->max_hp)
+                dmg = clamp64(dmg, 1, INT32_MAX);
+                tod_game_damage_hero_elem(g, h, (int32_t)dmg, TOD_ELEM_PHYSICAL);
+                if (h->status.reflect_ticks && h->status.reflect_pct)
+                    tod_game_damage_actor_elem(g, (size_t)(h - g->party), (size_t)(a - g->actors),
+                        (int32_t)clamp64((dmg * h->status.reflect_pct + 99) / 100, 0, INT32_MAX), TOD_ELEM_PHYSICAL);
+                if (a->alive && g->endgame_enabled && (a->affix_mask & TOD_AFFIX_VAMPIRIC) && a->hp < a->max_hp)
                     a->hp = add_stat(a->hp, clamp64(dmg / 2, 1, a->max_hp - a->hp));
                 h->anim_tick = h->attack_cd = 0;
                 h->alive = h->hp > 0;
@@ -1803,6 +2044,7 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
                     push_hero_audio(g, TOD_AUD_EV_DEATH, h);
             }
         }
+        if (!a->alive) return;
         anim = TOD_ANIM_ATTACK;
     } else if (busy) {
         return;
@@ -1830,7 +2072,17 @@ static void tick_projectiles(tod_game *g)
         int32_t target = nearest_hostile(g, p->x, p->y, 28, true);
         if (target >= 0 && p->from_party && p->owner_hero < TOD_GAME_PARTY) {
             p->active = false;
-            damage_actor(g, p->owner_hero, (size_t)target, p->damage);
+            if (p->element != TOD_ELEM_PHYSICAL || p->aoe_radius || p->burn_ticks || p->freeze_ticks || p->shock_ticks || p->knockback_px || p->chains_left) {
+                int64_t x = g->actors[target].x, y = g->actors[target].y;
+                for (size_t j = 0; j < g->actor_count; ++j) {
+                    tod_game_actor *a = &g->actors[j];
+                    if (!a->active || !a->alive || !a->hostile ||
+                        (j != (size_t)target && (!p->aoe_radius || dist_px(x, y, a->x, a->y) > p->aoe_radius ||
+                                                 !tod_game_segment_open(g, p->x, p->y, a->x, a->y)))) continue;
+                    tod_spells_apply_hit(g, p->owner_hero, a, (tod_element)p->element, p->damage,
+                                         p->burn_ticks, p->freeze_ticks, p->shock_ticks, p->knockback_px, p->chains_left);
+                }
+            } else damage_actor(g, p->owner_hero, (size_t)target, p->damage);
         }
     }
 }
@@ -1878,8 +2130,9 @@ static void use_endgame_prop(tod_game *g, tod_endgame_prop *prop)
             if (!hero->alive)
                 continue;
             hero->ki = hero->max_ki;
-            hero->weapon_min = add_stat(hero->weapon_min, 2);
-            hero->weapon_max = add_stat(hero->weapon_max, 2);
+            hero->base_weapon_min = add_stat(hero->base_weapon_min, 2);
+            hero->base_weapon_max = add_stat(hero->base_weapon_max, 2);
+            tod_game_recompute_hero_gear(g, i);
         }
         break;
     case TOD_PROP_CUBE_ALTAR:
@@ -1933,6 +2186,7 @@ static bool interact(tod_game *g, const tod_game_hero *h)
     for (size_t i = 0; i < g->actor_count; ++i) {
         const tod_game_actor *a = &g->actors[i];
         if (a->active && a->alive && !a->hostile && dist_px(h->x, h->y, a->x, a->y) <= 100) {
+            tod_quests_on_talk_npc_named(g, a->id, a->display_name);
             char msg[96];
             (void)snprintf(msg, sizeof msg, "%s: Greetings, samurai.", a->display_name);
             tod_game_push_msg(g, msg);
@@ -2038,9 +2292,28 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
     if (g->coop_players > 1)
         g->active_hero = 0;
     ++g->tick;
+    tod_quests_tick(&g->quests);
+    if (cmd->dismiss_dialogue)
+        tod_quests_dismiss_dialogue(&g->quests);
     tick_popups(g);
     if (g->hardcore_dead)
         return;
+    if (cmd->set_stance > 0 && cmd->set_stance <= TOD_STANCE_COUNT) {
+        static const char *const names[] = {"Aggressive", "Neutral", "Defensive", "Hold"};
+        g->ai.stance = (tod_ai_stance)(cmd->set_stance - 1);
+        tod_game_push_msg(g, names[g->ai.stance]);
+    }
+    if (cmd->set_formation > 0 && cmd->set_formation <= TOD_FORM_COUNT) {
+        static const char *const names[] = {"Wedge", "Line", "Box", "Spread"};
+        g->ai.formation = (tod_ai_formation)(cmd->set_formation - 1);
+        tod_game_push_msg(g, names[g->ai.formation]);
+    }
+    if (cmd->service_op)
+        tod_services_exec(g, cmd->service_op, cmd->service_arg0, cmd->service_arg1);
+    if (cmd->spend_stat >= TOD_STAT_STR && cmd->spend_stat <= TOD_STAT_KI &&
+        cmd->spend_stat_hero <= TOD_GAME_PARTY)
+        (void)tod_game_spend_stat_point(g, cmd->spend_stat_hero ? cmd->spend_stat_hero - 1 : g->active_hero,
+                                        (tod_stat_kind)cmd->spend_stat);
     if (cmd->toggle_loot_highlight)
         g->loot_highlight = !g->loot_highlight;
     if (g->endgame_enabled) {
@@ -2063,6 +2336,14 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         g->selected_actor = g->party[idx].target_actor;
     }
     tod_game_hero *h = &g->party[g->active_hero];
+    if (cmd->select_spell_id && cmd->select_spell_id <= TOD_SPELL_COUNT)
+        h->selected_spell = cmd->select_spell_id - 1;
+    if (cmd->upgrade_spell_id && cmd->upgrade_spell_id <= TOD_SPELL_COUNT)
+        (void)tod_spells_upgrade(g, g->active_hero, (tod_spell_id)(cmd->upgrade_spell_id - 1));
+    if (cmd->cast_spell) {
+        uint8_t id = cmd->cast_spell_id && cmd->cast_spell_id <= TOD_SPELL_COUNT ? cmd->cast_spell_id - 1 : h->selected_spell;
+        if (id < TOD_SPELL_COUNT) (void)tod_spells_cast(g, g->active_hero, (tod_spell_id)id, cmd->cast_target_x, cmd->cast_target_y);
+    }
     if (cmd->use_hp_potion && g->health_potions > 0) {
         tod_game_hero *oh = &g->party[living_actor_owner(g)];
         if (g->coop_players > 1 && (!oh->alive || oh->hp >= oh->max_hp)) {
@@ -2142,6 +2423,7 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
 
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
         tick_hero(g, i, cmd);
+    if (g->ai_hook) g->ai_hook(g);
     for (size_t i = 0; i < g->actor_count; ++i)
         tick_hostile(g, &g->actors[i]);
     if (!h->alive) {
@@ -2176,10 +2458,42 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         }
     }
     tick_projectiles(g);
+    tod_spells_tick_statuses(g);
     if (h->alive)
         pickup_loot(g, h);
     g->selected_actor = h->target_actor >= 0 && (size_t)h->target_actor < g->actor_count &&
                         g->actors[h->target_actor].alive ? h->target_actor : -1;
     tick_coop(g);
     update_camera(g, false);
+}
+
+/* Shared character data loader for the reserve roster. */
+void tod_game_init_reserve_character(tod_game *g, tod_game_hero *hero, const char *id)
+{
+    char_stats s = {20, 20, 20, 6, 12, 20, 6, true, 25, 150, 150, 150, 150, 500};
+    memset(hero, 0, sizeof *hero);
+    copy_text(hero->id, sizeof hero->id, id);
+    copy_text(hero->display_name, sizeof hero->display_name, id);
+    tod_xml_doc *doc = load_xml(g, "Config/Characters/Defaults/DefaultPC.xml.bin");
+    read_character(doc, &s, NULL, 0);
+    tod_xml_doc_free(doc);
+    doc = load_character(g, id);
+    read_character(doc, &s, hero->display_name, sizeof hero->display_name);
+    tod_xml_doc_free(doc);
+    hero->vit = s.vit; hero->str = s.str; hero->dex = s.dex;
+    hero->charisma = s.charisma; hero->str_max = s.str_max; hero->dex_max = s.dex_max;
+    hero->vit_max = s.vit_max; hero->cha_max = s.cha_max; hero->ki_max_cap = s.ki_max_cap;
+    hero->hp = hero->max_hp = (int32_t)clamp64((int64_t)s.vit * 3 + 120, 1, 1000000);
+    hero->ki = hero->max_ki = (int32_t)clamp64((int64_t)s.dex + 80, 0, 1000000);
+    hero->weapon_min = (int32_t)clamp64((int64_t)s.min + 10 + s.str / 12, 0, 1000000);
+    hero->weapon_max = (int32_t)clamp64((int64_t)(s.max > s.min ? s.max : s.min) + 14 + s.str / 10, 0, 1000000);
+    hero->speed_px = (int32_t)clamp64(s.speed / 2, 5, 9);
+    hero->armor_def = 5;
+    hero->base_weapon_min = hero->weapon_min; hero->base_weapon_max = hero->weapon_max;
+    hero->base_armor_def = hero->armor_def;
+    hero->alive = true; hero->level = 1; hero->next_xp = 100;
+    hero->attack_hit_frame = 6; hero->target_actor = -1; hero->weapon_class = TOD_WEAPON_SWORD;
+    hero->base_weapon_class = hero->weapon_class;
+    update_weapon(hero);
+    tod_spells_init_hero(hero);
 }

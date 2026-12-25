@@ -331,7 +331,13 @@ enum {
     SAVE_VERSION_4 = 4,
     SAVE_VERSION_5 = 5,
     SAVE_VERSION_6 = 6,
-    SAVE_VERSION = 7
+    SAVE_VERSION_7 = 7,
+    SAVE_VERSION_8 = 8,
+    SAVE_VERSION_9 = 9,
+    SAVE_VERSION_10 = 10,
+    SAVE_VERSION_11 = 11,
+    SAVE_VERSION_12 = 12,
+    SAVE_VERSION_CURRENT = SAVE_VERSION_12
 };
 
 typedef struct {
@@ -451,6 +457,17 @@ static void save_string(save_cursor *c, const char *src, char *dst, size_t cap)
         c->failed = true; \
 } while (0)
 
+static bool save_status(save_cursor *c, const tod_status_effects *src, tod_status_effects *dst)
+{
+    SAVE_U16(burn_ticks); SAVE_I32(burn_dmg);
+    SAVE_U16(freeze_ticks); SAVE_U16(shock_ticks); SAVE_U16(terror_ticks);
+    SAVE_U16(shield_ticks); SAVE_I32(shield_power);
+    SAVE_U16(reflect_ticks); SAVE_U8(reflect_pct); SAVE_U16(haste_ticks);
+    for (size_t i = 0; i < TOD_ELEM_COUNT; ++i) SAVE_I8(resist[i]);
+    SAVE_U8(burn_owner);
+    return !c->failed;
+}
+
 static bool save_actor_array(save_cursor *c, const tod_game_actor *src_array,
                              tod_game_actor *dst_array, size_t count,
                              size_t *dst_count)
@@ -503,6 +520,15 @@ static bool save_actor_array(save_cursor *c, const tod_game_actor *src_array,
             SAVE_RANGE(elite_tier, 1, 2);
             SAVE_STR(affix_label);
         }
+        if (c->version >= SAVE_VERSION_10) { SAVE_RANGE(boss_phase, 1, 2); }
+        else if (dst) dst->boss_phase = 0;
+        if (c->version >= SAVE_VERSION_8) {
+            if (!save_status(c, src ? &src->status : NULL, dst ? &dst->status : NULL)) return false;
+            SAVE_U16(spell_cd);
+        } else if (dst) {
+            dst->status = (tod_status_effects){0};
+            dst->spell_cd = 0;
+        }
     }
     return !c->failed;
 }
@@ -551,6 +577,14 @@ static bool save_loot_array(save_cursor *c, const tod_game_loot *src_array,
             dst->bonus_dmg = (dst->kind == TOD_LOOT_SWORD || dst->kind == TOD_LOOT_BOW) ?
                              dst->value : 0;
             dst->bonus_arm = (dst->kind == TOD_LOOT_ARMOR) ? dst->value : 0;
+        }
+        if (c->version >= SAVE_VERSION_12 || c->hash) {
+            SAVE_RANGE(equip_slot, 1, TOD_EQUIP_SLOT_COUNT - 1);
+            SAVE_RANGE(req_str, 2, INT16_MAX);
+            SAVE_RANGE(req_dex, 2, INT16_MAX);
+            SAVE_RANGE(req_level, 2, INT16_MAX);
+        } else if (dst) {
+            dst->equip_slot = dst->kind == TOD_LOOT_ARMOR ? TOD_SLOT_BODY : TOD_SLOT_WEAPON;
         }
     }
     return !c->failed;
@@ -640,7 +674,7 @@ static bool save_level_state(save_cursor *c, const tod_game_level_state *src,
     }
     if (!ok)
         return false;
-    if (c->version >= SAVE_VERSION || c->hash) {
+    if (c->version >= SAVE_VERSION_7 || c->hash) {
         for (size_t k = 0; k < 8; ++k)
             SAVE_U64(emlt_opened[k]);
     } else if (dst) {
@@ -657,6 +691,8 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
     const int64_t hero_extent_max = INT64_C(4096) * 65536;
     const bool extended = c->version >= SAVE_VERSION_3 || c->hash;
 
+    if (dst && c->version < SAVE_VERSION_11)
+        tod_quests_init(&dst->quests);
     if (dst && c->version < SAVE_VERSION_5)
         dst->profile_id = 0;
 
@@ -748,9 +784,142 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_I32(party[i].target_actor);
         SAVE_U16(party[i].attack_hit_frame);
         SAVE_BOOL(party[i].attack_did_hit);
+        if (c->version >= SAVE_VERSION_8) {
+            for (size_t j = 0; j < TOD_SPELL_COUNT; ++j) SAVE_U8(party[i].spell_lvl[j]);
+            SAVE_RANGE(party[i].selected_spell, 1, TOD_SPELL_COUNT);
+            SAVE_U8(party[i].spell_points); SAVE_U16(party[i].spell_cd);
+            if (!save_status(c, src ? &src->party[i].status : NULL, dst ? &dst->party[i].status : NULL)) return false;
+        } else if (dst) {
+            tod_spells_init_hero(&dst->party[i]);
+        }
+        if (c->version >= SAVE_VERSION_12 || c->hash) {
+            SAVE_RANGE(party[i].base_weapon_class, 4, TOD_WEAPON_UNARMED);
+            SAVE_I32(party[i].charisma); SAVE_BOUNDS(party[i].charisma, 0, 1000000);
+            SAVE_I32(party[i].str_max); SAVE_BOUNDS(party[i].str_max, 0, 1000000);
+            SAVE_I32(party[i].dex_max); SAVE_BOUNDS(party[i].dex_max, 0, 1000000);
+            SAVE_I32(party[i].vit_max); SAVE_BOUNDS(party[i].vit_max, 0, 1000000);
+            SAVE_I32(party[i].cha_max); SAVE_BOUNDS(party[i].cha_max, 0, 1000000);
+            SAVE_I32(party[i].ki_max_cap); SAVE_BOUNDS(party[i].ki_max_cap, 0, 1000000);
+            SAVE_U16(party[i].stat_points); SAVE_U8(party[i].wear_atk_ctr); SAVE_U8(party[i].wear_def_ctr);
+            SAVE_I32(party[i].gear_dmg_applied); SAVE_BOUNDS(party[i].gear_dmg_applied, -1000000, 1000000);
+            SAVE_I32(party[i].gear_arm_applied); SAVE_BOUNDS(party[i].gear_arm_applied, -1000000, 1000000);
+            SAVE_I32(party[i].base_weapon_min); SAVE_BOUNDS(party[i].base_weapon_min, 0, INT32_MAX);
+            SAVE_I32(party[i].base_weapon_max); SAVE_BOUNDS(party[i].base_weapon_max, SAVE_GET(party[i].base_weapon_min), INT32_MAX);
+            SAVE_I32(party[i].base_armor_def); SAVE_BOUNDS(party[i].base_armor_def, 0, INT32_MAX);
+        } else if (dst) {
+            tod_game_hero *h = &dst->party[i];
+            h->charisma = 25; h->cha_max = 150;
+            h->str_max = h->str > 150 ? h->str : 150;
+            h->dex_max = h->dex > 400 ? h->dex : 400;
+            h->vit_max = h->vit > 150 ? h->vit : 150;
+            h->ki_max_cap = h->max_ki > 500 ? h->max_ki : 500;
+        }
         if (SAVE_GET(party[i].target_actor) < -1 ||
             SAVE_GET(party[i].target_actor) >= TOD_GAME_MAX_ACTORS)
             return false;
+    }
+    if (c->version >= SAVE_VERSION_9) {
+    for (size_t i = 0; i < TOD_GAME_RESERVES; ++i) {
+        SAVE_STR(reserves[i].id);
+        SAVE_STR(reserves[i].display_name);
+        SAVE_I64(reserves[i].x);
+        SAVE_BOUNDS(reserves[i].x, -FP_MAX, FP_MAX);
+        SAVE_I64(reserves[i].y);
+        SAVE_BOUNDS(reserves[i].y, -FP_MAX, FP_MAX);
+        SAVE_I32(reserves[i].target_x);
+        SAVE_BOUNDS(reserves[i].target_x, -COORD_MAX, COORD_MAX);
+        SAVE_I32(reserves[i].target_y);
+        SAVE_BOUNDS(reserves[i].target_y, -COORD_MAX, COORD_MAX);
+        SAVE_BOOL(reserves[i].has_move_target);
+        SAVE_RANGE(reserves[i].path_len, 1, TOD_GAME_MAX_PATH);
+        SAVE_RANGE(reserves[i].path_idx, 1, SAVE_GET(reserves[i].path_len));
+        if (c->failed)
+            return false;
+        for (size_t j = 0; j < SAVE_GET(reserves[i].path_len); ++j) {
+            SAVE_I32(reserves[i].path[j].x);
+            SAVE_BOUNDS(reserves[i].path[j].x, -COORD_MAX, COORD_MAX);
+            SAVE_I32(reserves[i].path[j].y);
+            SAVE_BOUNDS(reserves[i].path[j].y, -COORD_MAX, COORD_MAX);
+        }
+        SAVE_RANGE(reserves[i].facing, 1, 7);
+        SAVE_RANGE(reserves[i].anim, 4, TOD_ANIM_DEATH);
+        SAVE_U16(reserves[i].anim_tick);
+        SAVE_U16(reserves[i].attack_cd);
+        SAVE_U16(reserves[i].hit_stun);
+        SAVE_I32(reserves[i].hp);
+        SAVE_I32(reserves[i].max_hp);
+        SAVE_BOUNDS(reserves[i].max_hp, 1, 1000000);
+        SAVE_BOUNDS(reserves[i].hp, 0, SAVE_GET(reserves[i].max_hp));
+        SAVE_I32(reserves[i].ki);
+        SAVE_I32(reserves[i].max_ki);
+        SAVE_BOUNDS(reserves[i].max_ki, 0, 1000000);
+        SAVE_BOUNDS(reserves[i].ki, 0, SAVE_GET(reserves[i].max_ki));
+        SAVE_I32(reserves[i].str);
+        SAVE_BOUNDS(reserves[i].str, 0, 1000000);
+        SAVE_I32(reserves[i].dex);
+        SAVE_BOUNDS(reserves[i].dex, 0, 1000000);
+        SAVE_I32(reserves[i].vit);
+        SAVE_BOUNDS(reserves[i].vit, 0, 1000000);
+        SAVE_I32(reserves[i].level);
+        SAVE_BOUNDS(reserves[i].level, 1, 9999);
+        SAVE_I32(reserves[i].xp);
+        SAVE_BOUNDS(reserves[i].xp, 0, 1000000000);
+        SAVE_I32(reserves[i].next_xp);
+        SAVE_BOUNDS(reserves[i].next_xp, 0, 1000000000);
+        SAVE_I32(reserves[i].weapon_min);
+        SAVE_BOUNDS(reserves[i].weapon_min, 0, 1000000);
+        SAVE_I32(reserves[i].weapon_max);
+        SAVE_BOUNDS(reserves[i].weapon_max, SAVE_GET(reserves[i].weapon_min), 1000000);
+        SAVE_I32(reserves[i].armor_def);
+        SAVE_BOUNDS(reserves[i].armor_def, -1000000, 1000000);
+        SAVE_I32(reserves[i].speed_px);
+        SAVE_BOUNDS(reserves[i].speed_px, 0, 64);
+        SAVE_I32(reserves[i].range_px);
+        SAVE_BOUNDS(reserves[i].range_px, 0, 2048);
+        SAVE_RANGE(reserves[i].weapon_class, 4, TOD_WEAPON_UNARMED);
+        SAVE_RANGE(reserves[i].armor_tier, 1, 2);
+        SAVE_RANGE(reserves[i].weapon_slot, 1, 3);
+        SAVE_BOOL(reserves[i].is_ranged);
+        SAVE_BOOL(reserves[i].alive);
+        SAVE_I32(reserves[i].target_actor);
+        SAVE_U16(reserves[i].attack_hit_frame);
+        SAVE_BOOL(reserves[i].attack_did_hit);
+        if (c->version >= SAVE_VERSION_8) {
+            for (size_t j = 0; j < TOD_SPELL_COUNT; ++j) SAVE_U8(reserves[i].spell_lvl[j]);
+            SAVE_RANGE(reserves[i].selected_spell, 1, TOD_SPELL_COUNT);
+            SAVE_U8(reserves[i].spell_points); SAVE_U16(reserves[i].spell_cd);
+            if (!save_status(c, src ? &src->reserves[i].status : NULL, dst ? &dst->reserves[i].status : NULL)) return false;
+        } else if (dst) {
+            tod_spells_init_hero(&dst->reserves[i]);
+        }
+        if (c->version >= SAVE_VERSION_12 || c->hash) {
+            SAVE_RANGE(reserves[i].base_weapon_class, 4, TOD_WEAPON_UNARMED);
+            SAVE_I32(reserves[i].charisma); SAVE_BOUNDS(reserves[i].charisma, 0, 1000000);
+            SAVE_I32(reserves[i].str_max); SAVE_BOUNDS(reserves[i].str_max, 0, 1000000);
+            SAVE_I32(reserves[i].dex_max); SAVE_BOUNDS(reserves[i].dex_max, 0, 1000000);
+            SAVE_I32(reserves[i].vit_max); SAVE_BOUNDS(reserves[i].vit_max, 0, 1000000);
+            SAVE_I32(reserves[i].cha_max); SAVE_BOUNDS(reserves[i].cha_max, 0, 1000000);
+            SAVE_I32(reserves[i].ki_max_cap); SAVE_BOUNDS(reserves[i].ki_max_cap, 0, 1000000);
+            SAVE_U16(reserves[i].stat_points); SAVE_U8(reserves[i].wear_atk_ctr); SAVE_U8(reserves[i].wear_def_ctr);
+            SAVE_I32(reserves[i].gear_dmg_applied); SAVE_BOUNDS(reserves[i].gear_dmg_applied, -1000000, 1000000);
+            SAVE_I32(reserves[i].gear_arm_applied); SAVE_BOUNDS(reserves[i].gear_arm_applied, -1000000, 1000000);
+            SAVE_I32(reserves[i].base_weapon_min); SAVE_BOUNDS(reserves[i].base_weapon_min, 0, INT32_MAX);
+            SAVE_I32(reserves[i].base_weapon_max); SAVE_BOUNDS(reserves[i].base_weapon_max, SAVE_GET(reserves[i].base_weapon_min), INT32_MAX);
+            SAVE_I32(reserves[i].base_armor_def); SAVE_BOUNDS(reserves[i].base_armor_def, 0, INT32_MAX);
+        } else if (dst) {
+            tod_game_hero *h = &dst->reserves[i];
+            h->charisma = 25; h->cha_max = 150;
+            h->str_max = h->str > 150 ? h->str : 150;
+            h->dex_max = h->dex > 400 ? h->dex : 400;
+            h->vit_max = h->vit > 150 ? h->vit : 150;
+            h->ki_max_cap = h->max_ki > 500 ? h->max_ki : 500;
+        }
+        if (SAVE_GET(reserves[i].target_actor) < -1 ||
+            SAVE_GET(reserves[i].target_actor) >= TOD_GAME_MAX_ACTORS)
+            return false;
+    }
+    } else if (dst) {
+        tod_services_init_reserves(dst);
     }
 
     if (SAVE_GET(selected_actor) < -1 ||
@@ -777,8 +946,15 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_BOUNDS(inv[i].value, -1000000, 1000000);
         SAVE_I8(inv[i].equipped_by);
         if (SAVE_GET(inv[i].equipped_by) < -1 ||
-            SAVE_GET(inv[i].equipped_by) >= TOD_GAME_PARTY)
+            SAVE_GET(inv[i].equipped_by) >= (c->version >= SAVE_VERSION_9 ? TOD_GAME_ROSTER_MAX : TOD_GAME_PARTY))
             return false;
+        if (c->version >= SAVE_VERSION_9) {
+            SAVE_U16(inv[i].durability);
+            SAVE_U16(inv[i].max_durability);
+            if (SAVE_GET(inv[i].durability) > SAVE_GET(inv[i].max_durability)) return false;
+        } else if (dst) {
+            dst->inv[i].durability = dst->inv[i].max_durability = 100;
+        }
         if (extended) {
             SAVE_RANGE(inv[i].rarity, 1, TOD_RARITY_COMPONENT);
             SAVE_U32(inv[i].waystone_depth);
@@ -789,6 +965,36 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
                 (SAVE_GET(inv[i].codex_id) >= TOD_ENDGAME_CODEX_MAX &&
                  SAVE_GET(inv[i].codex_id) != UINT8_MAX))
                 c->failed = true;
+        }
+        if (c->version >= SAVE_VERSION_12 || c->hash) {
+            SAVE_RANGE(inv[i].equip_slot, 1, TOD_EQUIP_SLOT_COUNT - 1);
+            SAVE_RANGE(inv[i].req_str, 2, INT16_MAX);
+            SAVE_RANGE(inv[i].req_dex, 2, INT16_MAX);
+            SAVE_RANGE(inv[i].req_level, 2, INT16_MAX);
+        } else if (dst) {
+            dst->inv[i].equip_slot = dst->inv[i].kind == TOD_LOOT_ARMOR ? TOD_SLOT_BODY : TOD_SLOT_WEAPON;
+        }
+    }
+    if (dst && c->version < SAVE_VERSION_12) {
+        for (size_t owner = 0; owner < TOD_GAME_ROSTER_MAX; ++owner) {
+            tod_game_hero *h = owner < TOD_GAME_PARTY ? &dst->party[owner] :
+                               &dst->reserves[owner - TOD_GAME_PARTY];
+            int64_t dmg = 0, arm = 0;
+            bool weapon_equipped = false;
+            for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i) {
+                const tod_game_item *it = &dst->inv[i];
+                if (!it->occupied || it->equipped_by != (int8_t)owner) continue;
+                if (it->equip_slot == TOD_SLOT_WEAPON) weapon_equipped = true;
+                dmg += it->bonus_dmg;
+                arm += it->bonus_arm;
+            }
+            h->base_weapon_class = !weapon_equipped ? h->weapon_class :
+                strcmp(h->id, "Wizard") == 0 ? TOD_WEAPON_POLEARM :
+                strcmp(h->id, "Archer") == 0 ? TOD_WEAPON_BOW : TOD_WEAPON_SWORD;
+            h->base_weapon_min = (int32_t)clamp((int64_t)h->weapon_min - dmg, 0, INT32_MAX);
+            h->base_weapon_max = (int32_t)clamp((int64_t)h->weapon_max - dmg, h->base_weapon_min, INT32_MAX);
+            h->base_armor_def = (int32_t)clamp((int64_t)h->armor_def - arm, 0, INT32_MAX);
+            tod_game_recompute_hero_gear(dst, owner);
         }
     }
     for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
@@ -808,6 +1014,14 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_BOUNDS(projs[i].damage, 0, 1000000);
         SAVE_U16(projs[i].ttl);
         SAVE_U8(projs[i].owner_hero);
+        if (c->version >= SAVE_VERSION_8) {
+            SAVE_RANGE(projs[i].element, 1, TOD_ELEM_COUNT - 1);
+            SAVE_RANGE(projs[i].spell_id, 1, TOD_SPELL_COUNT - 1);
+            SAVE_U16(projs[i].aoe_radius); SAVE_U16(projs[i].burn_ticks);
+            SAVE_U16(projs[i].freeze_ticks); SAVE_U16(projs[i].shock_ticks);
+            SAVE_SIGNED(projs[i].knockback_px, 2, UINT16_MAX);
+            SAVE_U8(projs[i].chains_left);
+        }
         if (SAVE_GET(projs[i].from_party) &&
             SAVE_GET(projs[i].owner_hero) >= TOD_GAME_PARTY)
             return false;
@@ -911,11 +1125,28 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         !save_props(c, src ? src->props : NULL, dst ? dst->props : NULL,
                     src ? src->prop_count : 0, dst ? &dst->prop_count : NULL))
         return false;
-    if (c->version >= SAVE_VERSION || c->hash) {
+    if (c->version >= SAVE_VERSION_7 || c->hash) {
         for (size_t k = 0; k < 8; ++k)
             SAVE_U64(emlt_opened[k]);
     } else if (dst) {
         memset(dst->emlt_opened, 0, sizeof dst->emlt_opened);
+    }
+    if (c->version >= SAVE_VERSION_10) {
+        SAVE_RANGE(ai.stance, 1, TOD_STANCE_COUNT - 1);
+        SAVE_RANGE(ai.formation, 1, TOD_FORM_COUNT - 1);
+    } else if (dst) {
+        dst->ai.stance = TOD_STANCE_NEUTRAL;
+        dst->ai.formation = TOD_FORM_WEDGE;
+    }
+    if (c->version >= SAVE_VERSION_11 || c->hash) {
+        for (size_t i = 0; i < TOD_QUEST_COUNT; ++i) {
+            SAVE_RANGE(quests.status[i], 1, TOD_QSTAT_DONE); /* width=1 byte, range 0..TOD_QSTAT_DONE */
+            SAVE_U32(quests.progress[i]);
+            SAVE_U16(quests.obj_mask[i]);
+        }
+        SAVE_BOOL(quests.campaign_victory);
+        SAVE_BOOL(quests.ng_plus_unlocked);
+        SAVE_U32(quests.ng_plus_cycle);
     }
     return !c->failed;
 }
@@ -943,7 +1174,7 @@ uint64_t tod_game_digest(const tod_game *g)
     tod_hasher h;
     tod_hasher_init(&h);
     tod_hasher_bytes(&h, "TODGAME1", 8);
-    save_cursor c = {.hash = &h, .left = TOD_GAME_SAVE_MAX_BYTES, .version = SAVE_VERSION};
+    save_cursor c = {.hash = &h, .left = TOD_GAME_SAVE_MAX_BYTES, .version = SAVE_VERSION_CURRENT};
     (void)save_payload(&c, g, NULL);
     return tod_hasher_digest(&h);
 }
@@ -959,7 +1190,7 @@ int tod_game_save_encode(const tod_game *g, uint8_t **out_buf, size_t *out_len)
 
     save_cursor payload = {.out = buf + SAVE_HEADER_SIZE,
                            .left = TOD_GAME_SAVE_MAX_BYTES - SAVE_HEADER_SIZE,
-                           .version = SAVE_VERSION};
+                           .version = SAVE_VERSION_CURRENT};
     if (!save_payload(&payload, g, NULL)) {
         free(buf);
         return -1;
@@ -969,7 +1200,7 @@ int tod_game_save_encode(const tod_game *g, uint8_t **out_buf, size_t *out_len)
     size_t payload_len = len - SAVE_HEADER_SIZE;
     memcpy(buf, "TODSAV01", 8);
     save_cursor header = {.out = buf + 8, .left = 8};
-    save_word(&header, 4, SAVE_VERSION);
+    save_word(&header, 4, SAVE_VERSION_CURRENT);
     save_word(&header, 4, payload_len);
     tod_sha256_bytes(buf + SAVE_HEADER_SIZE, payload_len, buf + 16);
     *out_buf = buf;
@@ -1028,7 +1259,7 @@ static tod_game *save_read(const uint8_t *buf, size_t len)
     save_cursor header = {.in = buf + 8, .left = 8};
     uint64_t version = save_word(&header, 4, 0);
     uint64_t payload_len = save_word(&header, 4, 0);
-    if (version < SAVE_VERSION_LEGACY || version > SAVE_VERSION ||
+    if (version < SAVE_VERSION_LEGACY || version > SAVE_VERSION_CURRENT ||
         payload_len != len - SAVE_HEADER_SIZE)
         return NULL;
 
@@ -1108,6 +1339,12 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
         return -1;
     }
 
+    tod_spells_init_defaults(&g->spells);
+    if (g->has_vfs && g->vfs)
+        tod_spells_load_vfs(&g->spells, g->vfs);
+    g->ai.stance = tmp->ai.stance;
+    g->ai.formation = tmp->ai.formation;
+    g->quests = tmp->quests;
     g->tick = tmp->tick;
     g->rng = tmp->rng;
     g->canvas_w = tmp->canvas_w;
@@ -1124,6 +1361,10 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     g->transitions = tmp->transitions;
     g->selected_actor = tmp->selected_actor;
     memcpy(g->party, tmp->party, sizeof g->party);
+    if (buf[8] < SAVE_VERSION_9 && g->has_vfs)
+        tod_services_init_reserves(g);
+    else
+        memcpy(g->reserves, tmp->reserves, sizeof g->reserves);
     memcpy(g->actors, tmp->actors, sizeof g->actors);
     g->actor_count = tmp->actor_count;
     memcpy(g->loot, tmp->loot, sizeof g->loot);

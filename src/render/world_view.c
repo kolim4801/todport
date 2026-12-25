@@ -37,6 +37,8 @@ static void wv_ui_free(tod_wv_ui_art *ui)
 {
     if (!ui)
         return;
+    tod_s8_image_free(&ui->title_bg);
+    tod_s8_image_free(&ui->title_logo);
     tod_s8_image_free(&ui->hud_bg);
     for (size_t i = 0; i < 4; ++i) {
         tod_s8_image_free(&ui->life_orb[i]);
@@ -135,6 +137,8 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
 
     if (!vfs || !ui)
         return;
+    wv_load_s8_img(vfs, "Interface/StartScreen/Background/Background.s8", "Interface/StartScreen/Background/PAL_Background.s8", 0, &ui->title_bg);
+    wv_load_s8_img(vfs, "Interface/StartScreen/ANIM_ToDLogo/TOD0020.s8", "Interface/StartScreen/ANIM_ToDLogo/PAL_Logo.s8", 0, &ui->title_logo);
     wv_load_s8_img(vfs, "Interface/PlayInterface/BckGrnd/Background.s8",
                    "Interface/PlayInterface/BckGrnd/PAL_Interface.s8", 0, &ui->hud_bg);
     for (uint16_t f = 0; f < 4; ++f) {
@@ -236,8 +240,7 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
                   ui->btn_stats[0].rgba && ui->btn_inv[0].rgba && ui->btn_taskbar[0].rgba &&
                   ui->heads[0][0].rgba;
     ui->loaded = hud_ok;
-    if (!hud_ok)
-        wv_ui_free(ui);
+    /* Optional title art remains usable when the gameplay HUD is incomplete. */
 }
 
 static void wv_reset_level(tod_world_view *wv)
@@ -660,7 +663,7 @@ static bool wv_any_modal(const tod_world_view *wv)
 {
     return wv && (wv->show_inv || wv->show_stats || wv->show_portals ||
                   wv->show_stash || wv->show_cube || wv->show_codex ||
-                  wv->show_help || wv->show_options);
+                  wv->show_help || wv->show_options || wv->show_quests || wv->show_spells || wv->show_tactics || wv->show_service != 0);
 }
 
 static bool wv_show_quest_button(const tod_world_view *wv)
@@ -671,7 +674,7 @@ static bool wv_show_quest_button(const tod_world_view *wv)
 
 static bool wv_orig_modal_ready(const tod_world_view *wv, int32_t canvas_w, int32_t canvas_h)
 {
-    if (!wv_orig_ui(wv, canvas_w, canvas_h) || wv->show_options)
+    if (!wv_orig_ui(wv, canvas_w, canvas_h) || wv->show_quests || wv->show_options || wv->show_spells || wv->show_tactics || wv->show_service != 0)
         return false;
     if (wv->show_inv || wv->show_stats) {
         return (!wv->show_inv || (wv->ui.inv_bg.rgba != NULL && wv->ui.btn_cancel_l.rgba != NULL)) &&
@@ -806,7 +809,7 @@ static const wv_option_button wv_option_buttons[] = {
     {TOD_WV_MOD_OPT_QUIT,    TOD_OPT_QUIT, TOD_OPT_QUIT,         16, 112, "[Quit]"}
 };
 
-enum { WV_OPTIONS_HEIGHT = 488, WV_OPTIONS_LINES = TOD_OPT_RESUME + 3 };
+enum { WV_OPTIONS_HEIGHT = 516, WV_OPTIONS_LINES = TOD_OPT_RESUME + 3 };
 
 static wv_rect wv_options_box(int32_t w, int32_t h)
 {
@@ -839,8 +842,8 @@ static int32_t wv_option_row_y(wv_rect box, int row)
     if (row < TOD_OPT_SLOT_BASE)
         return box.y + 48 + row * 28;
     if (row < TOD_OPT_RESUME)
-        return box.y + 302 + (row - TOD_OPT_SLOT_BASE) * 26;
-    return box.y + 445;
+        return box.y + 330 + (row - TOD_OPT_SLOT_BASE) * 26;
+    return box.y + 473;
 }
 
 static wv_rect wv_option_button_rect(wv_rect box, const wv_option_button *button, int row)
@@ -857,6 +860,11 @@ static bool wv_option_button_enabled(const tod_wv_options_state *opt, tod_wv_mod
     if (hit == TOD_WV_MOD_OPT_LOAD)
         return !opt->hardcore_locked && opt->slots[row - TOD_OPT_SLOT_BASE].occupied;
     return true;
+}
+
+static const tod_font *wv_ui_font(const tod_world_view *wv)
+{
+    return wv->has_ui_font && wv->ui_font.alpha ? &wv->ui_font : &wv->font;
 }
 
 static tod_wv_modal_hit wv_options_hit(const tod_world_view *wv, wv_rect box,
@@ -880,6 +888,8 @@ static tod_wv_modal_hit wv_options_hit(const tod_world_view *wv, wv_rect box,
     return TOD_WV_MOD_BG;
 }
 
+static int32_t wv_fit_text(const tod_font *f, char *s, int32_t limit);
+
 tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_game *g,
                                           int32_t canvas_w, int32_t canvas_h,
                                           int32_t mx, int32_t my, int *out_row)
@@ -892,13 +902,17 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
         return wv_options_hit(wv, wv_options_box(canvas_w, canvas_h), mx, my, out_row);
     if (!wv_orig_modal_ready(wv, canvas_w, canvas_h)) {
         int rows = 1, cols = 1;
-        if (wv->show_inv) { cols = 2; rows = TOD_GAME_INV_MAX / 2; }
-        else if (wv->show_stats) { rows = 9; }
+        if (wv->show_quests) { cols = 2; rows = TOD_QUEST_COUNT / 2; }
+        else if (wv->show_tactics) { rows = 8; }
+        else if (wv->show_service) { rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 6 : 5; }
+        else if (wv->show_spells) { cols = 2; rows = TOD_SPELL_COUNT / 2; }
+        else if (wv->show_inv) { cols = 2; rows = TOD_GAME_INV_MAX / 2; }
+        else if (wv->show_stats) { rows = 11; }
         else if (wv->show_portals) { rows = g ? (int)g->gate_count : 0; }
         else if (wv->show_stash) { cols = 2; rows = TOD_ENDGAME_STASH_MAX / 2; }
         else if (wv->show_cube) { rows = 4; }
         else if (wv->show_codex) { cols = 2; rows = TOD_ENDGAME_CODEX_MAX / 2; }
-        else { rows = 10; }
+        else { rows = 11; }
         tod_coop_hud hud;
         const tod_coop_state empty = {0};
         tod_coop_hud_layout(&hud, g ? &g->coop : &empty, canvas_w, canvas_h);
@@ -906,19 +920,44 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
                          ? (canvas_h > 120 ? canvas_h - 120 : canvas_h)
                          : (hud.gameplay_h > 0 ? hud.gameplay_h : canvas_h);
         int32_t step = wv->font.glyph_h + 3, w = canvas_w < 580 ? canvas_w : 580;
-        int32_t h = (rows + 2) * step + 8, left = (canvas_w - w) / 2;
+        if (wv->show_quests && gh >= 148 + rows + 2 && step > (gh - 148) / (rows + 2))
+            step = (gh - 148) / (rows + 2);
+        int32_t h = (2 * step + rows * step) + 8, left = (canvas_w - w) / 2;
         int32_t top = h < gh ? (gh - h) / 2 : 0;
         if (!wv_hit_rect(mx, my, left, top, w, h))
             return TOD_WV_MOD_NONE;
-        if (wv->show_stats && !wv->show_inv)
-            return TOD_WV_MOD_BG;
         int32_t ry = my - (top + 2 * step + 4);
         if (ry >= 0) {
             int row = ry / step;
             if (row >= 0 && row < rows) {
                 int col = cols == 2 && (mx - left) >= w / 2 ? 1 : 0;
+                if (wv->show_stats && !wv->show_inv) {
+                    int owner = wv->inv_target_hero;
+                    if (g && owner >= 0 && owner < TOD_GAME_PARTY &&
+                        g->party[owner].stat_points > 0 && row >= 2 && row <= 6) {
+                        const tod_game_hero *hero = &g->party[owner];
+                        const char *names[] = {"STR", "DEX", "VIT", "CHA", "KI"};
+                        int32_t values[] = {hero->str, hero->dex, hero->vit, hero->charisma, hero->max_ki};
+                        char line[160];
+                        snprintf(line, sizeof line, "%s: %" PRId32 " [+]", names[row - 2], values[row - 2]);
+                        wv_fit_text(&wv->font, line, row < 5 ? w / 2 - 16 : w - 16);
+                        char *button = strstr(line, "[+]");
+                        if (button) {
+                            *button = '\0';
+                            int32_t x = left + 8 + tod_font_measure_text(&wv->font, line, 1);
+                            int32_t width = tod_font_measure_text(&wv->font, "[+]", 1);
+                            if (mx >= x && mx - x < width) {
+                                if (out_row) *out_row = row - 1;
+                                return TOD_WV_MOD_OPT_INC;
+                            }
+                        }
+                    }
+                    return TOD_WV_MOD_BG;
+                }
                 if (out_row)
                     *out_row = col * rows + row;
+                if (wv->show_spells && (mx - left) % (w / 2) >= w / 2 - 30)
+                    return TOD_WV_MOD_OPT_INC;
                 return TOD_WV_MOD_ROW;
             }
         }
@@ -960,6 +999,30 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
             if (wv_hit_rect(mx, my, bx + 23, by + 85, 30, 32)) return TOD_WV_MOD_PREV_HERO;
             if (wv_hit_rect(mx, my, bx + 55, by + 85, 30, 32)) return TOD_WV_MOD_NEXT_HERO;
             if (wv_hit_rect(mx, my, bx + 318, by + 384, 45, 32)) return TOD_WV_MOD_CLOSE;
+            if (g) {
+                int owner = (wv->inv_target_hero >= 0 && wv->inv_target_hero < TOD_GAME_PARTY)
+                            ? wv->inv_target_hero : (int)g->active_hero;
+                if (owner < 0 || owner >= TOD_GAME_PARTY) owner = 0;
+                if (g->party[owner].stat_points > 0) {
+                    const tod_font *sf = wv_ui_font(wv);
+                    static const int ys[] = {140, 197, 254, 303};
+                    static const int rows[] = {1, 2, 3, 5};
+                    int32_t width = tod_font_measure_text(sf, "[+]", 1);
+                    for (size_t i = 0; i < sizeof ys / sizeof ys[0]; ++i) {
+                        if (wv_hit_rect(mx, my, bx + 142, by + ys[i], width, sf->glyph_h)) {
+                            if (out_row) *out_row = rows[i];
+                            return TOD_WV_MOD_OPT_INC;
+                        }
+                    }
+                    char prefix[64];
+                    snprintf(prefix, sizeof prefix, "CHA: %" PRId32 " ", g->party[owner].charisma);
+                    int32_t x = bx + 100 + tod_font_measure_text(sf, prefix, 1);
+                    if (wv_hit_rect(mx, my, x, by + 330, width, sf->glyph_h)) {
+                        if (out_row) *out_row = 4;
+                        return TOD_WV_MOD_OPT_INC;
+                    }
+                }
+            }
             return TOD_WV_MOD_BG;
         }
         return TOD_WV_MOD_NONE;
@@ -1373,9 +1436,10 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
 {
     static const char *const help[] = {
         "Mouse Move/Attack | WASD/Arrows Move", "1-4 Hero | Space Attack",
-        "H Health Potion | K Ki Potion", "G Pickup | U Stairs/Talk",
-        "I Inventory | P Portals | F1 Help", "F5 Save | F9 Load",
-        "[Alt/L] Loot Filter | [V] Vault | [C] Cube | [X] Codex | [R] Reset World",
+        "H Health | J Ki | K Spells | E/RClick Cast", "G Pickup | U Stairs/Talk",
+        "I Inventory | P Portals | F1 Help", "F5 Save | F9 Load | T Tactics | F Cycle Formation",
+        "B Blacksmith | N Priest | Y Daimyo Roster",
+        "[Alt/L] Loot Filter | [V] Vault | [C] Cube | Q Quest Log | X Codex | [R] Reset World",
         "O / Esc: Options & Save Slots",
         "F11 / Shift+F11 / F12: Fullscreen / Display / Shot",
         "Gamepad: Stick Move, A Attack, B Use, Start Menu"
@@ -1384,18 +1448,43 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
         "[1] 3 Components -> Radiant Core", "[2] Gear + Component -> Reforge",
         "[3] 3 Waystones -> Abyssal Waystone", "[4] 3 Uber Frags -> Open Uber Portal"
     };
-    enum { INV, STATS, PORTALS, STASH, CUBE, CODEX, HELP } mode =
-        wv->show_inv ? INV : wv->show_stats ? STATS :
+    enum { INV, STATS, PORTALS, STASH, CUBE, CODEX, SPELLS, SERVICE, TACTICS, QUESTS, HELP } mode =
+        wv->show_quests ? QUESTS : wv->show_tactics ? TACTICS : wv->show_service ? SERVICE : wv->show_spells ? SPELLS : wv->show_inv ? INV : wv->show_stats ? STATS :
         wv->show_portals ? PORTALS : wv->show_stash ? STASH :
         wv->show_cube ? CUBE : wv->show_codex ? CODEX : HELP;
-    int owner = (wv->inv_target_hero >= 0 && wv->inv_target_hero < TOD_GAME_PARTY)
-                ? wv->inv_target_hero : 0;
+    int owner = wv->show_spells ? (int)g->active_hero :
+                ((wv->inv_target_hero >= 0 && wv->inv_target_hero < TOD_GAME_PARTY)
+                 ? wv->inv_target_hero : 0);
     const tod_game_hero *hero = &g->party[owner];
     const tod_font *f = &wv->font;
     uint32_t discovered = g->profile ? g->profile->codex_discovered : 0;
     char title[80], hint[96] = "";
     size_t cols = 1, rows;
     switch (mode) {
+    case QUESTS: {
+        unsigned completed = 0;
+        for (size_t i = 0; i < TOD_QUEST_COUNT; ++i)
+            completed += g->quests.status[i] == TOD_QSTAT_DONE;
+        snprintf(title, sizeof title, "STRATEGIC QUEST LOG (Completed: %u/12)%s", completed,
+                 g->quests.campaign_victory ? " [VICTORY / NG+ UNLOCKED]" : "");
+        snprintf(hint, sizeof hint, "Non-sequential campaign quests  [Q] Close  [X] Holy Grail Codex");
+        cols = 2; rows = TOD_QUEST_COUNT / 2;
+        break;
+    }
+    case TACTICS:
+        snprintf(title, sizeof title, "CLAN TACTICS & FORMATIONS");
+        snprintf(hint, sizeof hint, "Click/Enter: Apply  [T] Tactics  [F] Cycle Formation  Esc: Close");
+        rows = 8;
+        break;
+    case SERVICE:
+        snprintf(title, sizeof title, "%s (Gold: %" PRId32 ")", wv->show_service == 1 ? "DAIMYO SHRINE ROSTER" : wv->show_service == 2 ? "BLACKSMITH FORGE" : "SHRINE PRIEST", g->gold);
+        snprintf(hint, sizeof hint, "%s", wv->show_service == 1 ? "Click/Enter: Swap Reserve or Revive  [P] Portals  Esc: Close" : "Click/Enter: Select Service  Esc: Close");
+        rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 6 : 5;
+        break;
+    case SPELLS:
+        snprintf(title, sizeof title, "SPELLBOOK - %.32s (Pts: %u, Ki: %" PRId32 "/%" PRId32 ")", hero->display_name, hero->spell_points, hero->ki, hero->max_ki);
+        snprintf(hint, sizeof hint, "Click/Enter: Select  U/+: Upgrade  Right-Click/E: Cast  Esc: Close");
+        cols = 2; rows = TOD_SPELL_COUNT / 2; break;
     case INV: {
         snprintf(title, sizeof title, "Inventory [I] -> H%d %.32s",
                  owner + 1, g->party[owner].display_name);
@@ -1406,8 +1495,8 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
     }
     case STATS:
         snprintf(title, sizeof title, "Hero Stats -> H%d %.32s", owner + 1, hero->display_name);
-        snprintf(hint, sizeof hint, "[1-4] Hero");
-        rows = 9;
+        snprintf(hint, sizeof hint, "Left/Right: Hero  1-5/[+]: Spend Pts  Esc: Close");
+        rows = 11;
         break;
     case PORTALS:
         snprintf(title, sizeof title, "Portals [P]");
@@ -1440,6 +1529,8 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
         break;
     }
     int32_t step = wv->font.glyph_h + 3, w = c->w < 580 ? c->w : 580;
+    if (mode == QUESTS && c->h >= 148 + (int32_t)rows + 2 && step > (c->h - 148) / ((int32_t)rows + 2))
+        step = (c->h - 148) / ((int32_t)rows + 2);
     int32_t h = 2 * step + (int32_t)rows * step + 8;
     int32_t x = (c->w - w) / 2, y = h < c->h ? (c->h - h) / 2 : 0;
     tod_canvas_fill_rect(c, x, y, w, h, 26, 30, 42, 255);
@@ -1455,21 +1546,83 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
             char line[160];
             uint8_t rgb[] = {240, 240, 240};
             size_t idx = col * rows + row;
-            int32_t cy = y + ((int32_t)row + 2) * step + 4;
-            if (mode == INV) {
+            int32_t cy = y + (2 + (int32_t)row) * step + 4;
+            if (mode == QUESTS) {
+                const tod_quest_def *d = tod_quest_get_def(idx);
+                tod_quest_status status = g->quests.status[idx];
+                const char *tag = status == TOD_QSTAT_DONE ? "[DONE]" : status == TOD_QSTAT_ACTIVE ? "[ACTV]" : "[OPEN]";
+                if (status == TOD_QSTAT_DONE) { rgb[0] = 100; rgb[1] = 210; rgb[2] = 120; }
+                else if (status == TOD_QSTAT_ACTIVE) { rgb[0] = 235; rgb[1] = 193; rgb[2] = 91; }
+                else { rgb[0] = rgb[1] = rgb[2] = 149; }
+                snprintf(line, sizeof line, "%s %s %s  %" PRIu32 "/%" PRIu32, tag, d->code, d->title, g->quests.progress[idx], d->goal);
+            } else if (mode == TACTICS) {
+                static const char *const stances[] = {"Aggressive", "Neutral", "Defensive", "Hold"};
+                static const char *const formations[] = {"Wedge", "Line", "Box", "Spread"};
+                if (row < 4) {
+                    const tod_tactic_params *p = &g->ai.params[row];
+                    snprintf(line, sizeof line, "%s %s  Follow: %" PRId32 "px, Engage: %" PRId32 "px",
+                             stances[row], (int)g->ai.stance == (int)row ? "[*]" : "[ ]",
+                             p->max_follow_px, p->max_enemy_px);
+                } else {
+                    snprintf(line, sizeof line, "%s %s", formations[row - 4],
+                             (int)g->ai.formation == (int)row - 4 ? "[*]" : "[ ]");
+                }
+            } else if (mode == SERVICE) {
+                if ((int)row == wv->service_cursor)
+                    tod_canvas_fill_rect(c, x + 4, cy, w - 8, step - 1, 52, 72, 75, 255);
+                if (wv->show_service == 1 && row < 10) {
+                    const tod_game_hero *h = row < 3 ? &g->reserves[row] : row < 7 ? &g->party[row - 3] : &g->reserves[row - 7];
+                    char status[48];
+                    if (h->alive) snprintf(status, sizeof status, "Alive");
+                    else if (g->hardcore_enabled) snprintf(status, sizeof status, "Hardcore");
+                    else snprintf(status, sizeof status, "Fallen - %" PRId32 "g", tod_services_revive_cost(h));
+                    if (row < 3) snprintf(line, sizeof line, "Swap Active (%s) <-> Reserve %zu: %s Lv%" PRId32 " (%s)", g->party[g->active_hero < TOD_GAME_PARTY ? g->active_hero : 0].display_name, row + 1, h->display_name, h->level, status);
+                    else snprintf(line, sizeof line, "Revive [%zu] %s Lv%" PRId32 " (%s)", row - 3, h->display_name, h->level, status);
+                } else if (wv->show_service == 1) snprintf(line, sizeof line, "Open Gate Portals [P]");
+                else if (wv->show_service == 2) {
+                    switch (row) {
+                    case 0: snprintf(line, sizeof line, "Repair All Gear (Cost: %" PRId32 "g)", tod_services_repair_cost(g)); break;
+                    case 1: case 2: case 3: snprintf(line, sizeof line, "Forge %s (Cost: %" PRId32 "g)", row == 1 ? "Katana" : row == 2 ? "Bow" : "Armor", tod_services_forge_cost(g)); break;
+                    case 4: snprintf(line, sizeof line, "Customize Gear + Component (Cost: 60g)"); break;
+                    default: snprintf(line, sizeof line, "Sell First Unequipped Bag Item"); break;
+                    }
+                } else {
+                    switch (row) {
+                    case 0: snprintf(line, sizeof line, "Heal & Cleanse Party (25g / Free if <25g)"); break;
+                    case 1: snprintf(line, sizeof line, "Buy Health Potion (30g | Owned: %" PRId32 ")", g->health_potions); break;
+                    case 2: snprintf(line, sizeof line, "Buy Ki Potion (35g | Owned: %" PRId32 ")", g->ki_potions); break;
+                    case 3: snprintf(line, sizeof line, "Shrine Offering - Clan Shield (100g)"); break;
+                    default: snprintf(line, sizeof line, "Revive First Fallen Samurai"); break;
+                    }
+                }
+            } else if (mode == SPELLS) {
+                const tod_spell_def *d = &g->spells.defs[idx];
+                int cls = tod_spells_class_index(hero->id);
+                unsigned max = cls >= 0 ? d->max_level[cls] : 0;
+                snprintf(line, sizeof line, "[%s] %s Lv %u/%u (Ki: %" PRId32 ")", tod_element_name(d->element), d->display_name, hero->spell_lvl[idx], max, tod_spells_mana_cost(d, hero->spell_lvl[idx] ? hero->spell_lvl[idx] : 1));
+                if (hero->selected_spell == idx) tod_canvas_fill_rect(c, cx - 2, cy, col_w - 12, step - 1, 52, 72, 75, 255);
+                wv_fit_text(f, line, col_w - 44);
+                if (tod_spells_can_upgrade(g, owner, (tod_spell_id)idx)) wv_text(c, f, x + (int32_t)col * col_w + col_w - 28, cy, "[+]");
+            } else if (mode == INV) {
                 const tod_game_item *item = &g->inv[idx];
-                snprintf(line, sizeof line, "[%02zu] %s", idx + 1, item->occupied ? item->name : "Empty");
+                bool gear = item->occupied && (item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW || item->kind == TOD_LOOT_ARMOR || item->equipped_by >= 0);
+                if (gear) snprintf(line, sizeof line, "[%s] %s", tod_equip_slot_name(item->equip_slot), item->name);
+                else snprintf(line, sizeof line, "[%02zu] %s", idx + 1, item->occupied ? item->name : "Empty");
                 if (item->occupied) {
-                    char equipped[16] = "", depth[24] = "", dmg[24] = "", arm[24] = "", tags[144];
+                    char equipped[16] = "", depth[24] = "", dmg[24] = "", arm[24] = "", tags[256];
                     if (item->equipped_by >= 0 && item->equipped_by < TOD_GAME_PARTY)
                         snprintf(equipped, sizeof equipped, " [H%d]", item->equipped_by + 1);
-                    if (item->rarity == TOD_RARITY_WAYSTONE)
+                    if (item->kind == TOD_LOOT_WAYSTONE)
                         snprintf(depth, sizeof depth, " (D%" PRIu32 ")", item->waystone_depth);
                     if (item->bonus_dmg)
                         snprintf(dmg, sizeof dmg, " %+" PRId32 " Dmg", item->bonus_dmg);
                     if (item->bonus_arm)
                         snprintf(arm, sizeof arm, " %+" PRId32 " Arm", item->bonus_arm);
-                    snprintf(tags, sizeof tags, "%s%s%s%s%s%s",
+                    if (gear) {
+                        if (item->req_str > 0 || item->req_dex > 0 || item->req_level > 1)
+                            snprintf(tags, sizeof tags, "%s%s %u/%u Req S%d D%d L%d%s%s%s%s", dmg, arm, item->durability, item->max_durability, item->req_str, item->req_dex, item->req_level, equipped, depth, item->affix_tag[0] ? " " : "", item->affix_tag);
+                        else snprintf(tags, sizeof tags, " %u/%u%s%s%s%s%s%s", item->durability, item->max_durability, equipped, dmg, arm, depth, item->affix_tag[0] ? " " : "", item->affix_tag);
+                    } else snprintf(tags, sizeof tags, "%s%s%s%s%s%s",
                              depth, equipped, dmg, arm, item->affix_tag[0] ? " " : "", item->affix_tag);
                     int32_t limit = col_w - 16;
                     int32_t tags_w = wv_fit_text(f, tags, limit / 2);
@@ -1481,17 +1634,28 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
                 switch (row) {
                 case 0: snprintf(line, sizeof line, "Name: %s", hero->display_name); break;
                 case 1: snprintf(line, sizeof line, "Class: %s", hero->id[0] ? hero->id : "Samurai"); break;
-                case 2: snprintf(line, sizeof line, "Level: %" PRId32, hero->level); break;
-                case 3: snprintf(line, sizeof line, "HP: %" PRId32 "/%" PRId32, hero->hp, hero->max_hp); break;
-                case 4: snprintf(line, sizeof line, "Ki: %" PRId32 "/%" PRId32, hero->ki, hero->max_ki); break;
-                case 5:
-                    snprintf(line, sizeof line, "Weapon: %s %" PRId32 "-%" PRId32,
-                             hero->is_ranged ? (hero->weapon_class == TOD_WEAPON_BOW ? "Bow" : "Staff") : "Katana",
-                             hero->weapon_min, hero->weapon_max);
+                case 2: case 3: case 4: case 5: case 6: {
+                    const char *names[] = {"STR", "DEX", "VIT", "CHA", "KI"};
+                    int32_t values[] = {hero->str, hero->dex, hero->vit, hero->charisma, hero->max_ki};
+                    snprintf(line, sizeof line, "%s: %" PRId32 " %s", names[row - 2], values[row - 2], hero->stat_points ? "[+]" : "");
                     break;
-                case 6: snprintf(line, sizeof line, "Armor: %" PRId32, hero->armor_def); break;
-                case 7: snprintf(line, sizeof line, "Gold: %" PRId32, g->gold); break;
-                default: snprintf(line, sizeof line, "Kills: %" PRIu32, g->kills); break;
+                }
+                case 7: snprintf(line, sizeof line, "Stat Points: %u  Spell Points: %u", hero->stat_points, hero->spell_points); break;
+                case 8: snprintf(line, sizeof line, "Level: %" PRId32 "  HP: %" PRId32 "/%" PRId32, hero->level, hero->hp, hero->max_hp); break;
+                default: {
+                    static const char *const tags[] = {"Wpn", "Head", "Body", "Arms", "Legs", "Amul"};
+                    size_t first = (row - 9) * 3;
+                    snprintf(line, sizeof line, "%s", row == 9 ? "Paperdoll Equipped: " : "                    ");
+                    for (size_t s = first; s < first + 3; ++s) {
+                        bool equipped = false;
+                        for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
+                            if (g->inv[i].occupied && g->inv[i].equipped_by == owner && g->inv[i].equip_slot == s) equipped = true;
+                        char part[24];
+                        snprintf(part, sizeof part, "[%s]%s ", tags[s], equipped ? "*" : "-");
+                        strncat(line, part, sizeof line - strlen(line) - 1);
+                    }
+                    break;
+                }
                 }
             } else if (mode == PORTALS) {
                 const tod_game_gate *gate = &g->gates[row];
@@ -1519,10 +1683,24 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
             } else {
                 snprintf(line, sizeof line, "%s", help[row]);
             }
-            wv_fit_text(f, line, col_w - 16);
+            if (mode == STATS && row < 5) {
+                char detail[96];
+                switch (row) {
+                case 0: snprintf(detail, sizeof detail, "Ki: %" PRId32 "/%" PRId32, hero->ki, hero->max_ki); break;
+                case 1: snprintf(detail, sizeof detail, "Weapon: %" PRId32 "-%" PRId32, hero->weapon_min, hero->weapon_max); break;
+                case 2: snprintf(detail, sizeof detail, "Armor: %" PRId32, hero->armor_def); break;
+                case 3: snprintf(detail, sizeof detail, "Gold: %" PRId32, g->gold); break;
+                default: snprintf(detail, sizeof detail, "Kills: %" PRIu32, g->kills); break;
+                }
+                wv_fit_text(f, line, col_w / 2 - 16);
+                wv_fit_text(f, detail, col_w - col_w / 2 - 16);
+                wv_text_rgba(c, f, cx + col_w / 2, cy, detail, rgb[0], rgb[1], rgb[2]);
+            } else wv_fit_text(f, line, col_w - 16);
             wv_text_rgba(c, f, cx, cy, line, rgb[0], rgb[1], rgb[2]);
             if ((mode == INV && (int)idx == wv->inv_cursor) ||
-                (mode == STASH && (int)idx == wv->stash_cursor))
+                (mode == STASH && (int)idx == wv->stash_cursor) ||
+                (mode == SPELLS && (int)idx == wv->spell_cursor) ||
+                (mode == TACTICS && (int)idx == wv->tactics_cursor))
                 tod_canvas_frame_rect(c, cx - 2, cy - 1, col_w - 12, step, 235, 193, 91, 200);
         }
     }
@@ -1563,22 +1741,18 @@ static size_t wv_hero_head_idx(const char *id)
     return 0;
 }
 
-static const tod_font *wv_ui_font(const tod_world_view *wv)
-{
-    return wv->has_ui_font && wv->ui_font.alpha ? &wv->ui_font : &wv->font;
-}
-
 static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
 {
     static const char *const labels[TOD_OPT_SLOT_BASE] = {
         "Display", "Fullscreen", "VSync", "Master Vol",
-        "Music Vol", "SFX Vol", "Mute", "Prompts"
+        "Music Vol", "SFX Vol", "Mute", "EAX Reverb", "Prompts"
     };
     static const char *const displays[TOD_DISP_COUNT] = {
         [TOD_DISP_SHARP] = "Pixel", [TOD_DISP_LINEAR] = "Linear",
         [TOD_DISP_SHARP2X] = "Sharp 2x", [TOD_DISP_CRT] = "CRT"
     };
     static const char *const prompts[] = {"Auto", "On", "Off"};
+    static const char *const reverb[] = {"Auto", "Hall", "Cavern", "Outdoor", "Sanctum", "Off"};
     const tod_wv_options_state *opt = &wv->opt_state;
     char master[16], music[16], sfx[16];
     snprintf(master, sizeof master, "%d%%", opt->master_vol);
@@ -1588,6 +1762,7 @@ static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
         displays[(unsigned)opt->display_mode < TOD_DISP_COUNT ? opt->display_mode : TOD_DISP_SHARP2X],
         opt->fullscreen ? "On" : "Off", opt->vsync ? "On" : "Off",
         master, music, sfx, opt->muted ? "On" : "Off",
+        reverb[opt->reverb_mode < 0 ? 0 : opt->reverb_mode > 5 ? 5 : opt->reverb_mode],
         prompts[(unsigned)opt->prompts_mode <= TOD_PROMPTS_OFF ? opt->prompts_mode : TOD_PROMPTS_AUTO]
     };
     wv_rect box = wv_options_box(c->w, c->h);
@@ -1603,7 +1778,7 @@ static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
     int32_t text_dy = (row_h - f->glyph_h) / 2;
     int32_t slots_y = box.h < WV_OPTIONS_HEIGHT
                     ? wv_option_row_y(box, TOD_OPT_SLOT_BASE) - wv_option_step(box)
-                    : box.y + 275;
+                    : box.y + 303;
     tod_canvas_fill_rect(c, 0, 0, c->w, c->h, 0, 0, 0, 148);
     tod_canvas_fill_rect(c, box.x, box.y, box.w, box.h, 16, 14, 12, 255);
     tod_canvas_frame_rect(c, box.x, box.y, box.w, box.h, 156, 124, 70, 255);
@@ -1750,11 +1925,23 @@ static void wv_tooltip_box(tod_canvas *c, const tod_font *f, int32_t ax, int32_t
     }
 }
 
+static void wv_gear_subtitle(char *sub, size_t size, const tod_game_item *item)
+{
+    char dmg[24] = "", arm[24] = "", req[64] = "", depth[24] = "";
+    if (item->bonus_dmg) snprintf(dmg, sizeof dmg, "  %+" PRId32 " dmg", item->bonus_dmg);
+    if (item->bonus_arm) snprintf(arm, sizeof arm, "  %+" PRId32 " arm", item->bonus_arm);
+    if (item->req_str > 0 || item->req_dex > 0 || item->req_level > 1)
+        snprintf(req, sizeof req, "  Req S%d D%d L%d", item->req_str, item->req_dex, item->req_level);
+    if (item->kind == TOD_LOOT_WAYSTONE)
+        snprintf(depth, sizeof depth, "  D%" PRIu32, item->waystone_depth);
+    snprintf(sub, size, "Dur %u/%u%s%s%s%s%s%s", item->durability, item->max_durability, req, dmg, arm, depth, item->affix_tag[0] ? "  " : "", item->affix_tag);
+}
+
 static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
 {
     static const char *const help[] = {
         "Mouse Move/Attack | WASD/Arrows Move", "1-4 Hero | Space Attack",
-        "H Health Potion | K Ki Potion", "G Pickup | U Stairs/Talk",
+        "H Health | J Ki | K Spells | E/RClick Cast", "G Pickup | U Stairs/Talk",
         "I Inventory | C Stats/Cube | P Portals | F1 Help", "F5 Save | F9 Load",
         "[Alt/L] Loot Filter | [V] Vault | [X] Codex | [R] Reset",
         "O / Esc: Options & Save Slots",
@@ -1766,7 +1953,7 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
         "[3] 3 Waystones -> Abyssal Waystone", "[4] 3 Uber Frags -> Open Uber Portal"
     };
     const tod_font *f = wv_ui_font(wv);
-    const tod_font *sf = &wv->font;
+    const tod_font *sf = wv_ui_font(wv);
     int32_t ox, oy, bx, by, bw, bh;
     wv_orig_origin(c->w, c->h, &ox, &oy);
     wv_orig_modal_box(wv, ox, oy, &bx, &by, &bw, &bh);
@@ -1850,13 +2037,28 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
 
         int32_t mx = wv->mouse_x, my = wv->mouse_y;
         if (wv_hit_rect(mx, my, ibx + 112, iby + 105, 73, 106)) {
-            char sub[64];
+            char title[96], sub[128];
+            const tod_game_item *equipped = NULL;
+            for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
+                if (g->inv[i].occupied && g->inv[i].equipped_by == owner && g->inv[i].equip_slot == TOD_SLOT_WEAPON) { equipped = &g->inv[i]; break; }
             snprintf(sub, sizeof sub, "Damage %" PRId32 "-%" PRId32, oh->weapon_min, oh->weapon_max);
-            wv_tooltip_box(c, f, mx, my, oh->is_ranged ? (oh->weapon_class == TOD_WEAPON_BOW ? "Bow" : "Staff") : "Katana", sub, NULL);
+            snprintf(title, sizeof title, "%s", oh->is_ranged ? (oh->weapon_class == TOD_WEAPON_BOW ? "Bow" : "Staff") : "Katana");
+            if (equipped) {
+                snprintf(title, sizeof title, "[%s] %s", tod_equip_slot_name(equipped->equip_slot), equipped->name);
+                wv_gear_subtitle(sub, sizeof sub, equipped);
+            }
+            wv_tooltip_box(c, f, mx, my, title, sub, NULL);
         } else if (wv_hit_rect(mx, my, ibx + 208, iby + 105, 73, 106) && oh->armor_def > 0) {
-            char sub[64];
+            char title[96] = "Armor", sub[128];
+            const tod_game_item *equipped = NULL;
+            for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
+                if (g->inv[i].occupied && g->inv[i].equipped_by == owner && g->inv[i].equip_slot == TOD_SLOT_BODY) { equipped = &g->inv[i]; break; }
             snprintf(sub, sizeof sub, "Defense %" PRId32, oh->armor_def);
-            wv_tooltip_box(c, f, mx, my, "Armor", sub, NULL);
+            if (equipped) {
+                snprintf(title, sizeof title, "[%s] %s", tod_equip_slot_name(equipped->equip_slot), equipped->name);
+                wv_gear_subtitle(sub, sizeof sub, equipped);
+            }
+            wv_tooltip_box(c, f, mx, my, title, sub, NULL);
         } else if (wv_hit_rect(mx, my, ibx + 20, iby + 322, 350, 172)) {
             int col = (mx - (ibx + 20)) / 35;
             int row = (my - (iby + 322)) / 43;
@@ -1865,9 +2067,19 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
                 const tod_game_item *item = &g->inv[idx];
                 uint8_t rgb[3];
                 wv_rarity_rgb(item->rarity, rgb);
-                char sub[64];
-                snprintf(sub, sizeof sub, "Value %" PRId32 " Gold", item->value);
-                wv_tooltip_box(c, f, mx, my, item->name, sub, rgb);
+                char title[96], sub[128];
+                bool gear = item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW || item->kind == TOD_LOOT_ARMOR || item->equipped_by >= 0;
+                if (gear) {
+                    snprintf(title, sizeof title, "[%s] %s", tod_equip_slot_name(item->equip_slot), item->name);
+                    wv_gear_subtitle(sub, sizeof sub, item);
+                } else {
+                    snprintf(title, sizeof title, "%s", item->name);
+                    if (item->kind == TOD_LOOT_WAYSTONE)
+                        snprintf(sub, sizeof sub, "Value %" PRId32 " Gold  D%" PRIu32 "%s%s", item->value, item->waystone_depth, item->affix_tag[0] ? "  " : "", item->affix_tag);
+                    else
+                        snprintf(sub, sizeof sub, "Value %" PRId32 " Gold%s%s", item->value, item->affix_tag[0] ? "  " : "", item->affix_tag);
+                }
+                wv_tooltip_box(c, f, mx, my, title, sub, rgb);
             }
         }
     }
@@ -1910,6 +2122,33 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
         wv_text_rgba(c, f, sbx + 102, sby + 254, buf, 238, 224, 190);
         snprintf(buf, sizeof buf, "%" PRId32, oh->max_ki);
         wv_text_rgba(c, f, sbx + 102, sby + 303, buf, 238, 224, 190);
+        if (oh->stat_points) {
+            const int ys[] = {140, 197, 254, 303};
+            for (size_t i = 0; i < sizeof ys / sizeof ys[0]; ++i)
+                wv_text_rgba(c, sf, sbx + 142, sby + ys[i], "[+]", 238, 212, 148);
+        }
+        snprintf(buf, sizeof buf, "CHA: %" PRId32 " %s", oh->charisma, oh->stat_points ? "[+]" : "");
+        wv_text_rgba(c, sf, sbx + 100, sby + 330, buf, 238, 224, 190);
+        snprintf(buf, sizeof buf, "Stat Points: %u  Spell Points: %u", oh->stat_points, oh->spell_points);
+        wv_text_rgba(c, sf, sbx + 95, sby + 423, buf, 238, 224, 190);
+        if (oh->stat_points)
+            wv_text_rgba(c, sf, sbx + 95, sby + 439,
+                         wv->show_inv ? "Click [+]: Spend Pts" : "1-5 / [+]: Spend Pts",
+                         238, 224, 190);
+        {
+            static const char *const tags[] = {"Wpn", "Head", "Body", "Arms", "Legs", "Amul"};
+            wv_text_rgba(c, sf, sbx + 20, sby + 490, "Paperdoll Equipped:", 238, 224, 190);
+            buf[0] = '\0';
+            for (size_t s = 0; s < TOD_EQUIP_SLOT_COUNT; ++s) {
+                bool equipped = false;
+                for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
+                    if (g->inv[i].occupied && g->inv[i].equipped_by == owner && g->inv[i].equip_slot == s) equipped = true;
+                char part[16];
+                snprintf(part, sizeof part, "[%s]%s", tags[s], equipped ? "*" : "-");
+                strncat(buf, part, sizeof buf - strlen(buf) - 1);
+            }
+            wv_text_rgba(c, sf, sbx + 20, sby + 505, buf, 238, 224, 190);
+        }
         snprintf(buf, sizeof buf, "%" PRId32, g->gold);
         wv_text_rgba(c, f, sbx + 102, sby + 366, buf, 235, 193, 91);
         wv_text_rgba(c, f, sbx + 212, sby + 140,
@@ -2234,7 +2473,7 @@ static void wv_orig_hud_tooltip(const tod_world_view *wv, tod_canvas *c, const t
             } else if (mx >= ox + 465 && mx < ox + 465 + 36 && my >= oy + 538 && my < oy + 538 + 38) {
                 title = "Health Potion (H)";
             } else if (mx >= ox + 503 && mx < ox + 503 + 36 && my >= oy + 538 && my < oy + 538 + 38) {
-                title = "Ki Potion (K)";
+                title = "Ki Potion";
             } else if (mx >= ox + 633 && mx < ox + 633 + 37 && my >= oy + 544 && my < oy + 544 + 37) {
                 title = "Switch Weapon (X)";
             } else if (wv->show_taskbar) {
@@ -2590,11 +2829,125 @@ static void wv_apply_lighting(tod_canvas *world, const tod_game *g, int32_t cam_
     free(grid);
 }
 
+static void wv_dialogue(const tod_world_view *wv, tod_canvas *c, const tod_game *g, int32_t bottom)
+{
+    if (!g->quests.dlg_active || c->w < 20 || bottom < 20) return;
+    const tod_font *f = &wv->font;
+    int32_t w = c->w < 560 ? c->w : 560;
+    char lines[6][sizeof g->quests.dlg_text];
+    size_t count = 0;
+    const char *p = g->quests.dlg_text;
+    while (*p && count < 6) {
+        size_t n = 0, last_space = 0;
+        while (p[n] && p[n] != '\n' && n + 1 < sizeof lines[0]) {
+            lines[count][n] = p[n]; lines[count][n + 1] = '\0';
+            if (tod_font_measure_text(f, lines[count], 1) > w - 16) break;
+            if (p[n] == ' ') last_space = n;
+            ++n;
+        }
+        if (p[n] && p[n] != '\n' && last_space) n = last_space;
+        if (!n && *p != '\n') n = 1;
+        memcpy(lines[count], p, n); lines[count][n] = '\0';
+        ++count;
+        p += n;
+        while (*p == ' ' || *p == '\n') ++p;
+    }
+    int32_t h = 26 + (int32_t)count * 12;
+    if (h > bottom) h = bottom;
+    int32_t x = (c->w - w) / 2, y = bottom - h;
+    tod_canvas_fill_rect(c, x, y, w, h, 25, 22, 21, 245);
+    tod_canvas_frame_rect(c, x, y, w, h, 185, 151, 75, 255);
+    char speaker[sizeof g->quests.dlg_speaker];
+    snprintf(speaker, sizeof speaker, "%s", g->quests.dlg_speaker);
+    wv_fit_text(f, speaker, w - 24);
+    wv_text_rgba(c, f, x + 8, y + 5, speaker, 235, 193, 91);
+    const char *hint = "[Space] Dismiss";
+    int32_t hint_w = tod_font_measure_text(f, hint, 1);
+    if (hint_w < w / 2)
+        wv_text_rgba(c, f, x + w - hint_w - 8, y + 5, hint, 170, 160, 140);
+    for (size_t line = 0; line < count; ++line)
+        wv_text_rgba(c, f, x + 8, y + 20 + (int32_t)line * 12, lines[line], 240, 233, 215);
+}
+
+static int title_count(const tod_world_view *wv)
+{
+    return wv->title_view == 0 ? 6 : wv->title_view == 1 ? 3 : (int)wv->movie_count + 1;
+}
+
+int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, int32_t mx, int32_t my)
+{
+    if (!wv || !wv->show_title || wv->show_options) return -1;
+    int count = title_count(wv), cols = wv->title_view == 2 ? 2 : 1;
+    int rows = (count + cols - 1) / cols, width = cw < 700 ? cw - 20 : 680;
+    int x = (cw - width) / 2, y = ch / 2 - rows * 24 / 2;
+    if (mx < x || mx >= x + width || my < y || my >= y + rows * 24) return -1;
+    int index = ((mx - x) * cols / width) * rows + (my - y) / 24;
+    return index < count ? index : -1;
+}
+
+static void wv_title_render(const tod_world_view *wv, tod_canvas *c)
+{
+    const tod_font *f = &wv->font;
+    tod_canvas_clear(c, 13, 12, 17, 255);
+    wv_blit_fit_rgba(c, 0, 0, c->w, c->h, &wv->ui.title_bg);
+    if (wv->ui.title_logo.rgba)
+        wv_blit_fit_rgba(c, 0, 15, c->w, c->h / 4, &wv->ui.title_logo);
+    else
+        wv_text(c, f, 20, 25, "THRONE OF DARKNESS - todport");
+    int count = title_count(wv), cols = wv->title_view == 2 ? 2 : 1;
+    int rows = (count + cols - 1) / cols, width = c->w < 700 ? c->w - 20 : 680;
+    int x = (c->w - width) / 2, y = c->h / 2 - rows * 24 / 2;
+    tod_canvas_fill_rect(c, x, y, width, rows * 24, 18, 15, 17, 235);
+    tod_canvas_frame_rect(c, x, y, width, rows * 24, 170, 140, 80, 255);
+    static const char *const main_rows[] = {"New Campaign", "Continue Autosave", "Procedural Endgame", "Cinematics", "Options", "Quit"};
+    static const char *const diffs[] = {"Base", "Easy", "Medium", "Hard"};
+    for (int i = 0; i < count; ++i) {
+        char label[128];
+        if (wv->title_view == 0) snprintf(label, sizeof label, "%s", main_rows[i]);
+        else if (wv->title_view == 1) {
+            if (i == 0) snprintf(label, sizeof label, "Difficulty: %s", diffs[wv->selected_diff % 4]);
+            else snprintf(label, sizeof label, "%s", i == 1 ? "Start Campaign" : "Back");
+        } else if ((size_t)i == wv->movie_count) snprintf(label, sizeof label, "Back");
+        else { const char *name = strrchr(wv->movie_paths[i], '/'); snprintf(label, sizeof label, "%s", name ? name + 1 : wv->movie_paths[i]); }
+        int px = x + (i / rows) * (width / cols), py = y + (i % rows) * 24;
+        if (i == wv->title_cursor) tod_canvas_fill_rect(c, px + 2, py + 1, width / cols - 4, 22, 75, 58, 38, 255);
+        wv_fit_text(f, label, width / cols - 16);
+        wv_text(c, f, px + 8, py + 5, label);
+    }
+    if (wv->movie_title[0]) wv_text(c, f, 20, c->h - 30, wv->movie_title);
+    if (wv->show_options) wv_options_render(wv, c);
+}
+
+static void wv_movie_render(const tod_world_view *wv, tod_canvas *c)
+{
+    tod_canvas_clear(c, 10, 9, 14, 255);
+    if (wv->movie_rgba && wv->movie_w && wv->movie_h) {
+        tod_s8_image img = {0};
+        img.rgba = (uint8_t *)wv->movie_rgba; img.width = wv->movie_w; img.height = wv->movie_h;
+        wv_blit_fit_rgba(c, 0, 0, c->w, c->h - 25, &img);
+    } else {
+        char line[128];
+        tod_canvas_frame_rect(c, 30, 30, c->w - 60, c->h - 75, 170, 140, 80, 255);
+        wv_text(c, &wv->font, 50, c->h / 2 - 30, wv->movie_title);
+        snprintf(line, sizeof line, "%ux%u  %u/%u", wv->movie_w, wv->movie_h, wv->movie_frame, wv->movie_total_frames);
+        wv_text(c, &wv->font, 50, c->h / 2, line);
+    }
+    const char *skip = "Space / Esc / Click: Skip";
+    wv_text(c, &wv->font, 20, c->h - 20, skip);
+    int32_t left = 30 + tod_font_measure_text(&wv->font, skip, 1);
+    const char *title = wv->movie_title;
+    while (*title && tod_font_measure_text(&wv->font, title, 1) > c->w - left - 10)
+        ++title;
+    wv_text(c, &wv->font, c->w - 10 - tod_font_measure_text(&wv->font, title, 1), c->h - 20, title);
+}
+
 void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_game *g)
 {
     if (!wv || !canvas)
         return;
     tod_canvas_clear(canvas, 0, 0, 0, 255);
+    if (wv->playing_movie) { wv_movie_render(wv, canvas); return; }
+    if (wv->show_title) { wv_title_render(wv, canvas); return; }
     if (!g)
         return;
 
@@ -2913,6 +3266,12 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                     name_y -= font->glyph_h + 7;
                 wv_text(&world, font, x - tod_font_measure_text(font, name, 1) / 2, name_y, name);
             }
+            const tod_status_effects *status = h ? &h->status : &a->status;
+            if (status->freeze_ticks) wv_ground_ring(&world, x, y, 18, (const uint8_t[]){135, 220, 255}, 220);
+            if (status->burn_ticks) tod_canvas_fill_rect(&world, x + ((g->tick & 1u) ? 9 : -12), head + 8, 4, 4, 255, 95, 25, 230);
+            if (status->terror_ticks) wv_ground_ring(&world, x, head - 5, 9, (const uint8_t[]){190, 80, 240}, 220);
+            if (h && status->shield_ticks) wv_ground_ring(&world, x, y - 10, 21, (const uint8_t[]){85, 230, 245}, 160);
+            if (h && status->reflect_ticks) wv_ground_ring(&world, x, y - 10, 24, (const uint8_t[]){255, 205, 75}, 160);
             if (coop_seat) {
                 char ptag[16];
                 snprintf(ptag, sizeof ptag, "P%zu", (size_t)item->idx + 1);
@@ -2938,7 +3297,14 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         int32_t dx = p->vx > 0 ? 1 : (p->vx < 0 ? -1 : 0);
         int32_t dy = p->vy > 0 ? 1 : (p->vy < 0 ? -1 : 0);
         int32_t ix = (int32_t)x, iy = (int32_t)y;
-        if (p->from_party) {
+        if (p->element != TOD_ELEM_PHYSICAL && p->element < TOD_ELEM_COUNT) {
+            static const uint8_t colors[TOD_ELEM_COUNT][3] = {{0,0,0},{255,120,20},{70,220,255},{185,150,45},{65,125,255},{180,55,225}};
+            const uint8_t *rgb = colors[p->element];
+            wv_diamond(&world, ix - 5 * dx, iy - 5 * dy, 3, rgb[0], rgb[1], rgb[2], 100);
+            wv_diamond(&world, ix, iy, 6, rgb[0], rgb[1], rgb[2], 110);
+            wv_diamond(&world, ix, iy, 3, rgb[0], rgb[1], rgb[2], 230);
+            wv_diamond(&world, ix, iy, 1, 255, 255, 225, 255);
+        } else if (p->from_party) {
             if (p->owner_hero < TOD_GAME_PARTY && g->party[p->owner_hero].weapon_class == TOD_WEAPON_BOW) {
                 tod_canvas_fill_rect(&world, ix - 2 * dx, iy - 2 * dy, 2, 2, 165, 120, 70, 255);
                 tod_canvas_fill_rect(&world, ix - dx, iy - dy, 2, 2, 165, 120, 70, 255);
@@ -2988,6 +3354,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
 
     if (orig_ui) {
         wv_orig_hud_render(wv, canvas, g);
+        wv_dialogue(wv, canvas, g, canvas->h > 120 ? canvas->h - 120 : canvas->h);
         return;
     }
 
@@ -3062,4 +3429,5 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         wv_modal(wv, &world, g);
     else
         wv_prompt_strip(wv, canvas, g, gh);
+    wv_dialogue(wv, canvas, g, gh);
 }

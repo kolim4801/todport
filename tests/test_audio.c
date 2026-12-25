@@ -167,6 +167,97 @@ static int test_mixer(void)
   return 0;
 }
 
+static int test_eax_reverb(void)
+{
+  CHECK(tod_audio_reverb_for_level("Citadel1_Shrine") == TOD_AUDIO_REVERB_STONE_HALL);
+  CHECK(tod_audio_reverb_for_level("Cave_01") == TOD_AUDIO_REVERB_CAVERN);
+  CHECK(tod_audio_reverb_for_level("Wilder_02") == TOD_AUDIO_REVERB_OUTDOOR);
+  CHECK(tod_audio_reverb_for_level("Dark_Citadel_Boss") == TOD_AUDIO_REVERB_DARK_SANCTUM);
+
+  int16_t impulse[16] = {24000, 24000};
+  tod_audio_clip clip = {impulse, 8, TOD_AUDIO_RATE, 2};
+  tod_audio_mixer m;
+  int16_t out[512];
+  int early = 0, late = 0;
+  bool diffuse = false;
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_CAVERN);
+  CHECK(tod_audio_mixer_play_clip(&m, &clip, 100, 0, false) == 0);
+  tod_audio_mixer_mix(&m, out, 8);
+  for (int pos = 0; pos < 44000; pos += 250) {
+    tod_audio_mixer_mix(&m, out, 250);
+    for (int i = 0; i < 250; ++i) {
+      int l = out[2 * i], r = out[2 * i + 1];
+      int peak = (l < 0 ? -l : l) + (r < 0 ? -r : r);
+      if (pos + i >= 1100 && pos + i < 2500) {
+        if (peak > early) early = peak;
+        if (l != r) diffuse = true;
+      }
+      if (pos + i >= 40000 && peak > late) late = peak;
+    }
+  }
+  CHECK(early > 100 && diffuse && late * 4 < early);
+
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_CAVERN);
+  CHECK(tod_audio_mixer_play_clip(&m, &clip, 100, 0, false) == 0);
+  tod_audio_mixer_mix(&m, out, 8);
+  for (int i = 0; i < 5; ++i) tod_audio_mixer_mix(&m, out, 250);
+  tod_audio_mixer ringing = m;
+  for (int setting = 0; setting < 2; ++setting) {
+    tod_audio_mixer reference = ringing;
+    bool audible = false;
+    int16_t reference_out[500];
+    m = ringing;
+    if (setting == 0)
+      tod_audio_mixer_set_volumes(&m, 100, 100, 0, false);
+    else
+      tod_audio_mixer_set_volumes(&m, 0, 100, 100, false);
+    for (int i = 0; i < 10; ++i) {
+      tod_audio_mixer_mix(&reference, reference_out, 250);
+      tod_audio_mixer_mix(&m, out, 250);
+      for (int j = 0; j < 500; ++j) {
+        if (reference_out[j] != 0) audible = true;
+        CHECK(out[j] == 0);
+      }
+    }
+    CHECK(audible);
+  }
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_CAVERN);
+  clip.frame_count = 4;
+  tod_audio_mixer_set_music_ex(&m, &clip, false);
+  m.music_fade = TOD_AUDIO_RATE / 20;
+  tod_audio_mixer_mix(&m, out, 4);
+  for (int pos = 0; pos < 2500; pos += 250) {
+    tod_audio_mixer_mix(&m, out, 250);
+    for (int i = 0; i < 500; ++i) CHECK(out[i] == 0);
+  }
+
+  int16_t loud[8] = {30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000};
+  tod_audio_clip loud_clip = {loud, 4, TOD_AUDIO_RATE, 2};
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_STONE_HALL);
+  for (int i = 0; i < 4; ++i)
+    CHECK(tod_audio_mixer_play_clip(&m, &loud_clip, 100, 0, false) == 0);
+  tod_audio_mixer_mix(&m, out, 4);
+  for (int i = 0; i < 8; ++i)
+    CHECK(out[i] > 30000 && out[i] < INT16_MAX && out[i] == out[0]);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_OFF);
+  tod_audio_mixer_mix(&m, out, 250);
+  for (int i = 0; i < 500; ++i) CHECK(out[i] == 0);
+  CHECK(tod_audio_mixer_play_clip(&m, &clip, 100, 0, false) == 0);
+  tod_audio_mixer_mix(&m, out, 4);
+  for (int i = 0; i < 8; ++i) CHECK(out[i] == impulse[i]);
+  return 0;
+}
+
 int main(void)
 {
   tod_audio_system sys;
@@ -174,6 +265,7 @@ int main(void)
   CHECK(test_malformed_mp3_side_info() == 0);
   CHECK(test_truncated_mp3_frame() == 0);
   CHECK(test_mixer() == 0);
+  CHECK(test_eax_reverb() == 0);
   CHECK(tod_audio_init(&sys, NULL, false) == 0);
   CHECK(sys.dev == 0 && sys.vfs == NULL);
   tod_audio_shutdown(&sys);

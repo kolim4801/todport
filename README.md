@@ -6,7 +6,8 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 
 - Original visual and gameplay parity work, with an 800×600 default and `sharp`, `linear`, `sharp2x`, and `crt` display modes.
 - Shared-screen local co-op for up to four players, controller support, on-screen gamepad and co-op prompts, and touch for menus.
-- Native audio with original MP3 level music and WAV/MP3 sound effects.
+- Five-element magic, 16 spells, seven-samurai roster, town services, companion tactics, and 12 strategic quests.
+- Native audio with original music and sound effects, environmental reverb, and spatial attenuation.
 - In-game Options & Save Slots menu (`O`, `Esc`, or gamepad Start) with live display, audio, and prompt controls and five numbered save slots.
 - Optional hash-verified Aklimovich v1.8 difficulty overlay and procedural endgame.
 - Autosave and `--continue` to resume; `--load` takes precedence.
@@ -65,6 +66,13 @@ Verified side-by-side against `Throne.exe` in its native environment:
 - **1:1 `.walk.sp` & Multi-State `EMLT` Obstacle Collision**: reads the original walkmaps alongside dynamic `EMLT` `OCOL` doors and barricades (`emlt_state` / `emlt_opened[8]`) with smooth `2:1` isometric diagonal wall sliding.
 - **Top-Left Full-Color Automap (`M`)**: authentic `(2, 2)` top-left `Map.map` minimap overlay with `000 - Team.s8` gold active-samurai and orange companion pins.
 - **Original S8 / XML Interface Chrome**: 7-samurai portrait strip, corner bezels, stone action bar & Ki orbs, `EnemyLifeBar`, floating bottom-left **`Q`** Quest Log button, animated metallic gauntlet cursor, proportional S8 serif fonts, warm candlelight lighting, diagonal shadows, `10×4` inventory icons, and simultaneous side-by-side **Character Stats (`Tab`)** + **Inventory (`I`)** windows.
+- **Five-Element Magic & 16 Spells**: Fire, Water, Earth, Lightning, and Dark spells with burn, freeze, shock, terror, shields, reflection, and haste. Open the Spellbook with `K`, cast with `E` or right-click, and use a Ki potion with `J`.
+- **Seven-Samurai Roster & Town Services**: four deployed heroes and three Shrine reserves (Berserker, Brick, Ninja). Daimyo (`Y`) swaps and revives; Blacksmith (`B`) repairs, forges, customizes, and sells; Priest (`N`) heals, provides potions, accepts offerings, and revives. Services have original voiced greetings and combat, dungeon, and Hardcore guards.
+- **Companion Tactics & Boss AI**: `Tactics.xml.bin` supports Aggressive, Neutral, Defensive, and Hold stances and Wedge, Line, Box, and Spread formations. Companions route around walls, kite at range, auto-cast as Wizards, and retreat when injured; bosses have multiple phases. Open Tactics with `T` and cycle formations with `F`.
+- **12 Open-World Strategic Quests**: non-sequential `SQ01`–`SQ12` lead through Dark Warlord Zanshin and NG+ unlock. The `.seq` dialogue parser supports voiced `Quests/Vocals` playback; `Q` opens the Quest Log.
+- **Equipment & Stats**: six paperdoll slots (Weapon, Head, Body, Arms, Legs, Amulet), durability wear and repair, and STR/DEX/level requirements. Allocate five points per level to STR, DEX, VIT, CHA, and KI with `[+]` or `1`–`5` in Stats, subject to XML class caps.
+- **Start Screen & Cinematics**: original `Interface/StartScreen` art and `Music/MenuLoop.mp3`; a Bink 1 (`.bik`) container parser supports synchronized playback via optional system `ffmpeg` on `PATH` and reports its absence cleanly.
+- **Original Save Import**: `--import-orig-save PATH` reads text/INI and narrow heuristic binary hero records. Original binary quest and world sections remain unmapped.
 
 ## 1–4 Player Local Couch Co-op
 
@@ -74,7 +82,7 @@ Gamepad and co-op control prompts can be set to `auto`, `on`, or `off` through t
 
 ## Native Audio and Options
 
-The native audio engine plays original MP3 level music and WAV/MP3 sound effects from the game archives. Open Options & Save Slots with `O`, `Esc`, or gamepad Start to change display mode, fullscreen, VSync, audio volumes, mute, and prompt mode live. The five numbered slots use `todport_slot1.todsav` through `todport_slot5.todsav` and preserve Hardcore, Profile, and Vault invariants.
+The native audio engine plays original MP3 level music, ambient zone audio, and WAV/MP3 sound effects from the game archives. Its pure-C11 stereo Schroeder/Freeverb comb-and-allpass SFX bus provides Stone Hall, Cavern, Outdoor, Dark Sanctum, and Off presets, automatically selected by level or configured live in Options and `audio.reverb`; music stays clean. It also provides 2D distance attenuation and a smooth soft master limiter, with no extra shared libraries beyond `libSDL2` and `libc`. Open Options & Save Slots with `O`, `Esc`, or gamepad Start to change display mode, fullscreen, VSync, audio volumes, mute, and prompt mode live. The five numbered slots use `todport_slot1.todsav` through `todport_slot5.todsav` and preserve Hardcore, Profile, and Vault invariants.
 
 ## Opt-In Hash-Verified Aklimovich v1.8 Runtime Overlay
 
@@ -124,7 +132,15 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | **`V`** | Toggle **32-Slot Shared Clan Vault** |
 | **`X`** | Toggle **24-Item Holy Grail Codex** |
 | **`M`** | Toggle top-left **`Map.map`** full-color automap |
-| **`Q`** | Toggle **Quest Log / Help** (opens Codex in `--endgame`) |
+| **`Q`** | Toggle **Quest Log** (opens Codex in `--endgame`) |
+| **`K`** | Open Spellbook |
+| **`E` / Right Click** | Cast active spell |
+| **`J`** | Use Ki potion |
+| **`B`** | Open Blacksmith |
+| **`N`** | Open Priest |
+| **`Y`** | Open Daimyo / Reserves |
+| **`T`** | Open Tactics |
+| **`F`** | Cycle formation |
 | **`P`** | Toggle **Waystone / Gate Portals** modal |
 | **`F5` / `F9`** | Quick Save (`F5`) · Vault checkpoint commit (`F9`) |
 | **`F1` / `O` / `Esc`** | Toggle Help (`F1`) · Open Options (`O` / `Esc`); `Esc` also closes open modals |
@@ -135,6 +151,8 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | :--- | :--- |
 | `--gamedir PATH` | Path to unmodified retail or GOG *Throne of Darkness* archives (default from `settings.ini` `game.dir`) |
 | `--settings PATH` | Alternative `settings.ini` path |
+| `--skip-title` | Bypass the title screen and enter gameplay directly |
+| `--import-orig-save PATH` | Read-only import of an original `.sav` into native `.todsav`, then exit |
 | `--mute` | Mute audio |
 | `--no-audio` | Disable audio output |
 | `--width N`, `--height N` | Window size (`320..4096`, default **`800×600`**) |
@@ -163,10 +181,11 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 
 ## Quality Gates
 
-- `23/23` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
-- `23/23` ASan / UBSan / LSan CTest passing (0 memory leaks).
+- `30/30` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
+- `30/30` ASan / UBSan / LSan CTest passing (0 memory leaks).
 - `./tools/check-clean.sh` clean repository check passing.
-- Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0xd63cd22e8d4cedfb`, Aklimovich Easy `--smoke-play 600`: `0x04241323b09d6745`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
+- Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0x4df85a375254f728`, Aklimovich Easy `--smoke-play 600`: `0xaa4965e729834150`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
+- Limits: `.bik` decoding requires optional external `ffmpeg`; the read-only heuristic `.sav` importer leaves original binary quest and world sections unmapped. Co-op is offline and local only, without Battle.net or LAN networking. Throne Patch 1.3.2 beta is archived under `mods/extras/` and unused by the engine.
 
 ## Legal Notice
 
@@ -188,6 +207,7 @@ paths resolve against the settings file's directory.
 | `audio.master` | `80` | Master volume (0–100) |
 | `audio.music` | `70` | Music volume (0–100) |
 | `audio.sfx` | `90` | Sound effects volume (0–100) |
+| `audio.reverb` | `auto` | Environmental reverb: `auto`, `hall`, `cavern`, `outdoor`, `sanctum`, or `off` |
 | `audio.mute` | `0` | Mute audio when nonzero |
 | `ui.prompts` | `auto` | On-screen control prompts: `auto`, `on`, or `off` |
 | `tick.hz` | `30` | Simulation tick rate (1–1000; provisional) |

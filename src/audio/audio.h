@@ -11,6 +11,18 @@ enum {
   TOD_AUDIO_CACHE_MAX_BYTES = 16u * 1024u * 1024u
 };
 
+typedef enum {
+  TOD_AUDIO_REVERB_OFF = 0, TOD_AUDIO_REVERB_OUTDOOR,
+  TOD_AUDIO_REVERB_STONE_HALL, TOD_AUDIO_REVERB_CAVERN,
+  TOD_AUDIO_REVERB_DARK_SANCTUM, TOD_AUDIO_REVERB_COUNT
+} tod_audio_reverb_preset;
+
+typedef struct tod_audio_reverb {
+  float buf[11576];
+  float lp[8];
+  unsigned idx[12];
+} tod_audio_reverb;
+
 typedef struct tod_audio_voice {
   const tod_audio_clip *clip;
   uint32_t pos;
@@ -27,6 +39,9 @@ typedef struct tod_audio_mixer {
   const tod_audio_clip *music_clip;
   uint32_t music_pos;
   uint32_t music_fade;
+  bool music_loop;
+  tod_audio_reverb_preset reverb_preset;
+  tod_audio_reverb reverb;
 } tod_audio_mixer;
 
 typedef struct tod_audio_cache_slot {
@@ -48,6 +63,10 @@ typedef struct tod_audio_system {
 
 const char *tod_audio_component(void);
 void tod_audio_mixer_init(tod_audio_mixer *m);
+void tod_audio_mixer_set_reverb(tod_audio_mixer *m, tod_audio_reverb_preset preset);
+void tod_audio_set_reverb(tod_audio_system *sys, tod_audio_reverb_preset preset);
+const char *tod_audio_reverb_name(tod_audio_reverb_preset preset);
+tod_audio_reverb_preset tod_audio_reverb_for_level(const char *level_name);
 void tod_audio_mixer_set_volumes(tod_audio_mixer *m, int master, int music, int sfx,
                                  bool muted);
 /* Gain is 0..100 percent, pan is -100 (left) to +100 (right); both are clamped.
@@ -56,6 +75,7 @@ int tod_audio_mixer_play_clip(tod_audio_mixer *m, const tod_audio_clip *clip,
                              uint8_t gain, int8_t pan, bool loop);
 /* Mixer clips are borrowed. Pass NULL to clear the music track. */
 void tod_audio_mixer_set_music(tod_audio_mixer *m, const tod_audio_clip *clip);
+void tod_audio_mixer_set_music_ex(tod_audio_mixer *m, const tod_audio_clip *clip, bool loop);
 void tod_audio_mixer_stop_clip(tod_audio_mixer *m, const tod_audio_clip *clip);
 void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frames);
 
@@ -71,5 +91,7 @@ void tod_audio_set_volumes(tod_audio_system *sys, int master, int music, int sfx
 int tod_audio_play_vfs(tod_audio_system *sys, const char *vfs_path, uint8_t gain,
                        int8_t pan);
 int tod_audio_play_music_vfs(tod_audio_system *sys, const char *vfs_path);
+void tod_audio_stop_music(tod_audio_system *sys);
+int tod_audio_play_music_wav(tod_audio_system *sys, const uint8_t *wav, size_t len, bool loop);
 
 #endif

@@ -3,6 +3,7 @@
 #include "platform/platform.h"
 
 #include <SDL.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,93 @@ static int clamp(int value, int lo, int hi)
 void tod_audio_mixer_init(tod_audio_mixer *m)
 {
   *m = (tod_audio_mixer){.master = 80, .music = 70, .sfx = 90};
+}
+
+void tod_audio_mixer_set_reverb(tod_audio_mixer *m, tod_audio_reverb_preset preset)
+{
+  if ((unsigned)preset >= TOD_AUDIO_REVERB_COUNT)
+    preset = TOD_AUDIO_REVERB_OFF;
+  if (m->reverb_preset != preset) {
+    memset(&m->reverb, 0, sizeof m->reverb);
+    m->reverb_preset = preset;
+  }
+}
+
+const char *tod_audio_reverb_name(tod_audio_reverb_preset preset)
+{
+  static const char *const names[] = {"Off", "Outdoor", "Stone Hall", "Cavern", "Dark Sanctum"};
+  return names[(unsigned)preset < TOD_AUDIO_REVERB_COUNT ? (unsigned)preset : 0];
+}
+
+static bool contains_case(const char *text, const char *word)
+{
+  if (!text) return false;
+  for (; *text; ++text) {
+    const char *a = text, *b = word;
+    while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+      ++a; ++b;
+    }
+    if (!*b) return true;
+  }
+  return false;
+}
+
+tod_audio_reverb_preset tod_audio_reverb_for_level(const char *level_name)
+{
+  static const char *const cavern[] = {"cave", "crypt", "dungeon", "catacomb", "mine", "sewer"};
+  static const char *const sanctum[] = {"nether", "dark", "throne", "boss", "zanshin"};
+  static const char *const outdoor[] = {"wilder", "village", "outside", "courtyard", "forest", "road"};
+  for (size_t i = 0; i < sizeof cavern / sizeof cavern[0]; ++i)
+    if (contains_case(level_name, cavern[i])) return TOD_AUDIO_REVERB_CAVERN;
+  for (size_t i = 0; i < sizeof sanctum / sizeof sanctum[0]; ++i)
+    if (contains_case(level_name, sanctum[i])) return TOD_AUDIO_REVERB_DARK_SANCTUM;
+  for (size_t i = 0; i < sizeof outdoor / sizeof outdoor[0]; ++i)
+    if (contains_case(level_name, outdoor[i])) return TOD_AUDIO_REVERB_OUTDOOR;
+  return TOD_AUDIO_REVERB_STONE_HALL;
+}
+
+static float flush_small(float v)
+{
+  return v > -1e-20f && v < 1e-20f ? 0.0f : v;
+}
+
+static float reverb_channel(tod_audio_reverb *r, unsigned channel, float input,
+                            float feedback, float damp)
+{
+  static const unsigned lengths[12] = {1116, 1188, 1277, 1356, 1139, 1211, 1300, 1379,
+                                       225, 556, 248, 579};
+  static const unsigned offsets[12] = {0, 1116, 2304, 3581, 4937, 6076, 7287, 8587,
+                                       9966, 10191, 10747, 10995};
+  float sum = 0.0f;
+  for (unsigned n = channel * 4; n < channel * 4 + 4; ++n) {
+    float *delay = r->buf + offsets[n];
+    float out = delay[r->idx[n]];
+    r->lp[n] = flush_small(out * (1.0f - damp) + r->lp[n] * damp);
+    delay[r->idx[n]] = flush_small(input + r->lp[n] * feedback);
+    if (++r->idx[n] == lengths[n]) r->idx[n] = 0;
+    sum += out;
+  }
+  for (unsigned n = 8 + channel * 2; n < 10 + channel * 2; ++n) {
+    float *delay = r->buf + offsets[n];
+    float delayed = delay[r->idx[n]];
+    delay[r->idx[n]] = flush_small(sum + delayed * 0.5f);
+    sum = flush_small(-sum + delayed);
+    if (++r->idx[n] == lengths[n]) r->idx[n] = 0;
+  }
+  return sum;
+}
+
+static int16_t limit_sample(float value)
+{
+  float magnitude = value < 0.0f ? -value : value;
+  if (magnitude > 24576.0f) {
+    float excess = (magnitude - 24576.0f) / 8191.0f;
+    magnitude = 24576.0f + 8191.0f * excess / (1.0f + excess);
+    value = value < 0.0f ? -magnitude : magnitude;
+  }
+  if (value > INT16_MAX) value = INT16_MAX;
+  if (value < INT16_MIN) value = INT16_MIN;
+  return (int16_t)value;
 }
 
 void tod_audio_mixer_set_volumes(tod_audio_mixer *m, int master, int music, int sfx,
@@ -55,9 +143,15 @@ int tod_audio_mixer_play_clip(tod_audio_mixer *m, const tod_audio_clip *clip,
 
 void tod_audio_mixer_set_music(tod_audio_mixer *m, const tod_audio_clip *clip)
 {
+  tod_audio_mixer_set_music_ex(m, clip, true);
+}
+
+void tod_audio_mixer_set_music_ex(tod_audio_mixer *m, const tod_audio_clip *clip, bool loop)
+{
   m->music_clip = clip && clip->samples && clip->frame_count ? clip : NULL;
   m->music_pos = 0;
   m->music_fade = 0;
+  m->music_loop = loop;
 }
 
 void tod_audio_mixer_stop_clip(tod_audio_mixer *m, const tod_audio_clip *clip)
@@ -72,12 +166,14 @@ void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frame
 {
   int master = m->muted ? 0 : m->master;
   int music_scale = master * m->music;
+  bool reverb_enabled = m->reverb_preset != TOD_AUDIO_REVERB_OFF;
+  float sfx_bus_gain = (float)(master * m->sfx) / 10000.0f;
   int64_t voice_scale[TOD_AUDIO_MAX_VOICES][2];
   for (size_t i = 0; i < TOD_AUDIO_MAX_VOICES; ++i) {
     const tod_audio_voice *voice = &m->voices[i];
     int gain = clamp(voice->gain, 0, 100);
     int pan = clamp(voice->pan, -100, 100);
-    int64_t scale = (int64_t)master * m->sfx * gain;
+    int64_t scale = reverb_enabled ? gain : (int64_t)master * m->sfx * gain;
     voice_scale[i][0] = scale * (pan <= 0 ? 100 : 100 - pan);
     voice_scale[i][1] = scale * (pan >= 0 ? 100 : 100 + pan);
   }
@@ -90,16 +186,21 @@ void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frame
         scale = music_scale * (int)m->music_fade++ / MUSIC_FADE_FRAMES;
       left = sample[0] * scale / 10000;
       right = sample[1] * scale / 10000;
-      if (++m->music_pos == m->music_clip->frame_count)
+      if (++m->music_pos == m->music_clip->frame_count) {
         m->music_pos = 0;
+        if (!m->music_loop) m->music_clip = NULL;
+      }
     }
+    int32_t mus_l = left, mus_r = right;
+    if (reverb_enabled) left = right = 0;
     for (size_t i = 0; i < TOD_AUDIO_MAX_VOICES; ++i) {
       tod_audio_voice *voice = &m->voices[i];
       if (!voice->active)
         continue;
       const int16_t *sample = voice->clip->samples + (size_t)voice->pos * 2;
-      left += (int32_t)(sample[0] * voice_scale[i][0] / (100LL * 100 * 100 * 100));
-      right += (int32_t)(sample[1] * voice_scale[i][1] / (100LL * 100 * 100 * 100));
+      int64_t divisor = reverb_enabled ? 100LL * 100 : 100LL * 100 * 100 * 100;
+      left += (int32_t)(sample[0] * voice_scale[i][0] / divisor);
+      right += (int32_t)(sample[1] * voice_scale[i][1] / divisor);
       if (++voice->pos == voice->clip->frame_count) {
         if (voice->loop)
           voice->pos = 0;
@@ -107,8 +208,19 @@ void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frame
           *voice = (tod_audio_voice){0};
       }
     }
-    *out_stereo++ = (int16_t)clamp(left, INT16_MIN, INT16_MAX);
-    *out_stereo++ = (int16_t)clamp(right, INT16_MIN, INT16_MAX);
+    if (!reverb_enabled) {
+      *out_stereo++ = (int16_t)clamp(left, INT16_MIN, INT16_MAX);
+      *out_stereo++ = (int16_t)clamp(right, INT16_MIN, INT16_MAX);
+    } else {
+      static const float feedback[] = {0.0f, 0.45f, 0.72f, 0.84f, 0.88f};
+      static const float damp[] = {0.0f, 0.30f, 0.40f, 0.55f, 0.45f};
+      static const float wet[] = {0.0f, 0.14f, 0.28f, 0.40f, 0.46f};
+      unsigned p = (unsigned)m->reverb_preset;
+      float l = reverb_channel(&m->reverb, 0, left * (1.0f / 32768.0f), feedback[p], damp[p]);
+      float r = reverb_channel(&m->reverb, 1, right * (1.0f / 32768.0f), feedback[p], damp[p]);
+      *out_stereo++ = limit_sample(sfx_bus_gain * ((float)left + l * wet[p] * 32768.0f) + (float)mus_l);
+      *out_stereo++ = limit_sample(sfx_bus_gain * ((float)right + r * wet[p] * 32768.0f) + (float)mus_r);
+    }
   }
 }
 
@@ -171,6 +283,14 @@ static void unlock_audio(const tod_audio_system *sys)
 {
   if (sys->dev)
     SDL_UnlockAudioDevice(sys->dev);
+}
+
+void tod_audio_set_reverb(tod_audio_system *sys, tod_audio_reverb_preset preset)
+{
+  if (!sys) return;
+  lock_audio(sys);
+  tod_audio_mixer_set_reverb(&sys->mixer, preset);
+  unlock_audio(sys);
 }
 
 void tod_audio_set_volumes(tod_audio_system *sys, int master, int music, int sfx,
@@ -275,6 +395,30 @@ int tod_audio_play_music_vfs(tod_audio_system *sys, const char *vfs_path)
   sys->music = clip;
   memcpy(sys->music_path, stat.path, len + 1);
   tod_audio_mixer_set_music(&sys->mixer, &sys->music);
+  unlock_audio(sys);
+  tod_audio_clip_free(&previous);
+  return 0;
+}
+
+void tod_audio_stop_music(tod_audio_system *sys)
+{
+  if (!sys) return;
+  lock_audio(sys);
+  tod_audio_mixer_set_music(&sys->mixer, NULL);
+  sys->music_path[0] = '\0';
+  tod_audio_clip_free(&sys->music);
+  unlock_audio(sys);
+}
+
+int tod_audio_play_music_wav(tod_audio_system *sys, const uint8_t *wav, size_t len, bool loop)
+{
+  tod_audio_clip clip;
+  if (!sys || !wav || tod_audio_decode_wav(wav, len, &clip) != 0) return -1;
+  lock_audio(sys);
+  tod_audio_clip previous = sys->music;
+  sys->music = clip;
+  sys->music_path[0] = '\0';
+  tod_audio_mixer_set_music_ex(&sys->mixer, &sys->music, loop);
   unlock_audio(sys);
   tod_audio_clip_free(&previous);
   return 0;
