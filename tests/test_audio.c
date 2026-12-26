@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "audio/audio.h"
+#include "audio/audio_game.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(c) do { if (!(c)) { \
@@ -167,6 +169,83 @@ static int test_mixer(void)
   return 0;
 }
 
+static int test_crossfade(void)
+{
+  int16_t a[] = {10000, 10000}, b[] = {0, 0};
+  tod_audio_clip clip_a = {a, 1, TOD_AUDIO_RATE, 2};
+  tod_audio_clip clip_b = {b, 1, TOD_AUDIO_RATE, 2};
+  tod_audio_mixer m;
+  int16_t out[200];
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_music_ex(&m, &clip_a, true);
+  tod_audio_mixer_mix(&m, out, 4);
+  tod_audio_mixer_set_music_ex(&m, &clip_b, true);
+  CHECK(m.fade_clip == &clip_a && m.fade_total == 11025 && m.fade_rem == 20);
+  tod_audio_mixer_mix(&m, out, 1);
+  CHECK(out[0] > 0 && out[0] < 100 && out[1] == out[0]);
+  tod_audio_mixer_set_music_ex(&m, NULL, true);
+  tod_audio_mixer_set_music_ex(&m, &clip_a, true);
+  m.music_fade = TOD_AUDIO_RATE / 20;
+  tod_audio_mixer_set_music_ex(&m, &clip_b, true);
+  CHECK(m.fade_clip == &clip_a && m.fade_total == 11025 && m.fade_rem == 11025);
+  tod_audio_mixer_mix(&m, out, 100);
+  CHECK(out[0] == 10000 && out[1] == 10000 && out[198] > 0);
+  CHECK(m.fade_rem == 10925);
+  for (int i = 0; i < 110; ++i) tod_audio_mixer_mix(&m, out, 100);
+  tod_audio_mixer_mix(&m, out, 25);
+  CHECK(m.fade_clip == NULL);
+  return 0;
+}
+
+static int test_null_device_poll(void)
+{
+  tod_audio_system sys;
+  uint8_t buf[48];
+  const uint8_t pcm[] = {0x10, 0x27};
+  int16_t out[200];
+  size_t len = wav(buf, TOD_AUDIO_RATE, 1, 16, pcm, sizeof pcm);
+  CHECK(tod_audio_init(&sys, NULL, false) == 0 && sys.dev == 0);
+  CHECK(tod_audio_play_music_wav(&sys, buf, len, true) == 0);
+  tod_audio_mixer_mix(&sys.mixer, out, 4);
+  CHECK(tod_audio_play_music_wav(&sys, buf, len, true) == 0);
+  CHECK(sys.prev_music.samples && sys.mixer.fade_clip == &sys.prev_music);
+  tod_audio_poll(&sys);
+  CHECK(sys.prev_music.samples != NULL);
+  for (int i = 0; i < 110; ++i) tod_audio_mixer_mix(&sys.mixer, out, 100);
+  tod_audio_mixer_mix(&sys.mixer, out, 25);
+  CHECK(sys.mixer.fade_clip == NULL);
+  tod_audio_poll(&sys);
+  CHECK(sys.prev_music.samples == NULL && sys.prev_music.frame_count == 0);
+  tod_audio_poll(&sys);
+  tod_audio_shutdown(&sys);
+  return 0;
+}
+
+static int test_game_event_cleanup(void)
+{
+  tod_vfs *vfs = NULL;
+  tod_audio_system sys;
+  tod_game *g = calloc(1, sizeof *g);
+  CHECK(g != NULL);
+  CHECK(tod_vfs_init(&vfs) == TOD_VFS_OK);
+  CHECK(tod_audio_init(&sys, vfs, false) == 0);
+  tod_audio_forget_game_paths(NULL);
+  for (int i = 0; i < 3; ++i) {
+    g->audio_events[0].kind = TOD_AUD_EV_PICKUP;
+    g->audio_event_count = 1;
+    tod_audio_consume_game_events(&sys, g);
+    CHECK(g->audio_event_count == 0);
+    tod_audio_consume_game_events(&sys, g);
+    tod_audio_forget_game_paths(vfs);
+    tod_audio_forget_game_paths(vfs);
+  }
+  tod_audio_shutdown(&sys);
+  tod_vfs_shutdown(vfs);
+  free(g);
+  return 0;
+}
+
 static int test_eax_reverb(void)
 {
   CHECK(tod_audio_reverb_for_level("Citadel1_Shrine") == TOD_AUDIO_REVERB_STONE_HALL);
@@ -180,6 +259,18 @@ static int test_eax_reverb(void)
   int16_t out[512];
   int early = 0, late = 0;
   bool diffuse = false;
+  tod_audio_mixer_init(&m);
+  tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
+  tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_CAVERN);
+  for (int i = 0; i < 9; ++i) tod_audio_mixer_mix(&m, out, 250);
+  CHECK(m.reverb_silent_frames == 2048u);
+  unsigned reverb_idx = m.reverb.idx[0];
+  tod_audio_mixer_mix(&m, out, 1);
+  CHECK(m.reverb.idx[0] == reverb_idx);
+  CHECK(tod_audio_mixer_play_clip(&m, &clip, 100, 0, false) == 0);
+  tod_audio_mixer_mix(&m, out, 1);
+  CHECK(m.reverb_silent_frames == 0);
+  CHECK(m.reverb.idx[0] != reverb_idx);
   tod_audio_mixer_init(&m);
   tod_audio_mixer_set_volumes(&m, 100, 100, 100, false);
   tod_audio_mixer_set_reverb(&m, TOD_AUDIO_REVERB_CAVERN);
@@ -265,6 +356,9 @@ int main(void)
   CHECK(test_malformed_mp3_side_info() == 0);
   CHECK(test_truncated_mp3_frame() == 0);
   CHECK(test_mixer() == 0);
+  CHECK(test_crossfade() == 0);
+  CHECK(test_null_device_poll() == 0);
+  CHECK(test_game_event_cleanup() == 0);
   CHECK(test_eax_reverb() == 0);
   CHECK(tod_audio_init(&sys, NULL, false) == 0);
   CHECK(sys.dev == 0 && sys.vfs == NULL);

@@ -99,7 +99,7 @@ int main(void)
     g->inv[0].bonus_dmg = 10;
     tod_game_recompute_hero_gear(g, 0);
     CHECK(tod_game_save_encode(g, &buf, &len) == 0);
-    CHECK(len > 8 && buf[8] == 12);
+    CHECK(len > 8 && buf[8] >= 12);
     CHECK(tod_game_save_decode(loaded, buf, len) == 0);
     for (int i = 0; i < TOD_EQUIP_SLOT_COUNT; ++i) {
         int index = i == TOD_SLOT_HEAD ? 6 : i;

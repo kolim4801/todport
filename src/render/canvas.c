@@ -6,6 +6,8 @@
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 typedef struct {
@@ -116,7 +118,43 @@ static void fill_rect(tod_canvas *c, int64_t x, int64_t y, int64_t w,
       fill_span(dst, (size_t)(clip.x1 - clip.x0), color);
       continue;
     }
-    for (int64_t xx = clip.x0; xx < clip.x1; xx++, dst += 4) {
+    int64_t xx = clip.x0;
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
+    const uint16_t weights[8] = {(uint16_t)weighted[0], (uint16_t)weighted[1],
+                                 (uint16_t)weighted[2], 0, (uint16_t)weighted[0],
+                                 (uint16_t)weighted[1], (uint16_t)weighted[2], 0};
+    for (; clip.x1 - xx >= 4; xx += 4, dst += 16) {
+      if (dst[3] != 255u || dst[7] != 255u || dst[11] != 255u || dst[15] != 255u) {
+        for (size_t i = 0; i < 16; i += 4) blend_pixel(dst + i, color);
+        continue;
+      }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+      uint8x16_t pixels = vld1q_u8(dst);
+      uint16x8_t weight = vld1q_u16(weights);
+      uint16x8_t lo = vaddq_u16(vmulq_n_u16(vmovl_u8(vget_low_u8(pixels)), (uint16_t)inv), weight);
+      uint16x8_t hi = vaddq_u16(vmulq_n_u16(vmovl_u8(vget_high_u8(pixels)), (uint16_t)inv), weight);
+      lo = vaddq_u16(lo, vdupq_n_u16(128));
+      hi = vaddq_u16(hi, vdupq_n_u16(128));
+      lo = vshrq_n_u16(vaddq_u16(lo, vshrq_n_u16(lo, 8)), 8);
+      hi = vshrq_n_u16(vaddq_u16(hi, vshrq_n_u16(hi, 8)), 8);
+      uint8x16_t out = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+      const uint8_t alpha[16] = {0,0,0,255,0,0,0,255,0,0,0,255,0,0,0,255};
+      vst1q_u8(dst, vorrq_u8(out, vld1q_u8(alpha)));
+#else
+      __m128i pixels = _mm_loadu_si128((const __m128i *)dst);
+      __m128i zero = _mm_setzero_si128(), weight = _mm_loadu_si128((const __m128i *)weights);
+      __m128i factor = _mm_set1_epi16((short)inv), bias = _mm_set1_epi16(128);
+      __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(pixels, zero), factor), weight);
+      __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(pixels, zero), factor), weight);
+      lo = _mm_add_epi16(lo, bias); hi = _mm_add_epi16(hi, bias);
+      lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+      hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+      __m128i out = _mm_or_si128(_mm_packus_epi16(lo, hi), _mm_set1_epi32((int)0xff000000u));
+      _mm_storeu_si128((__m128i *)dst, out);
+#endif
+    }
+#endif
+    for (; xx < clip.x1; xx++, dst += 4) {
       if (dst[3] == 255u) {
         for (size_t i = 0; i < 3; i++)
           dst[i] = (uint8_t)div255(weighted[i] + dst[i] * inv);
@@ -151,7 +189,8 @@ void tod_canvas_frame_rect(tod_canvas *c, int32_t x, int32_t y, int32_t w,
 
 static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
                              const uint8_t *rgba, int32_t w, int32_t h, size_t stride,
-                             bool additive, uint8_t alpha_scale, const uint8_t tint[3])
+                             bool additive, uint8_t alpha_scale, const uint8_t tint[3],
+                             const uint16_t *row_min_x, const uint16_t *row_max_x)
 {
   canvas_clip clip;
   if (!rgba || !alpha_scale || !clip_rect(c, x, y, w, h, &clip) ||
@@ -161,14 +200,21 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
 
   bool untinted = !tint || (tint[0] == 255u && tint[1] == 255u && tint[2] == 255u);
   for (int64_t yy = clip.y0; yy < clip.y1; yy++) {
-    const uint8_t *src = rgba + (size_t)(yy - y) * stride +
-                         (size_t)(clip.x0 - x) * 4u;
-    uint8_t *dst = c->rgba + (size_t)yy * c->stride + (size_t)clip.x0 * 4u;
+    size_t sy = (size_t)(yy - y);
+    int64_t row_x0 = clip.x0, row_x1 = clip.x1;
+    if (row_min_x && row_max_x) {
+      int64_t rx0 = x + row_min_x[sy], rx1 = x + row_max_x[sy];
+      if (row_x0 < rx0) row_x0 = rx0;
+      if (row_x1 > rx1) row_x1 = rx1;
+      if (row_x0 >= row_x1) continue;
+    }
+    const uint8_t *src = rgba + sy * stride + (size_t)(row_x0 - x) * 4u;
+    uint8_t *dst = c->rgba + (size_t)yy * c->stride + (size_t)row_x0 * 4u;
     if (!additive && untinted && alpha_scale == 255u) {
-      int64_t xx = clip.x0;
+      int64_t xx = row_x0;
 #if (defined(__ARM_NEON) || defined(__aarch64__)) && \
     defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-      for (; clip.x1 - xx >= 4; xx += 4, src += 16, dst += 16) {
+      for (; row_x1 - xx >= 4; xx += 4, src += 16, dst += 16) {
         uint8x16_t v = vld1q_u8(src);
         uint32x4_t a = vshrq_n_u32(vreinterpretq_u32_u8(v), 24);
 #if defined(__aarch64__)
@@ -192,8 +238,21 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
           }
         }
       }
+#elif defined(__SSE2__)
+      for (; row_x1 - xx >= 4; xx += 4, src += 16, dst += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)src);
+        __m128i alpha = _mm_srli_epi32(v, 24);
+        int transparent = _mm_movemask_epi8(_mm_cmpeq_epi32(alpha, _mm_setzero_si128()));
+        if (transparent == 0xffff) continue;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(alpha, _mm_set1_epi32(255))) == 0xffff)
+          _mm_storeu_si128((__m128i *)dst, v);
+        else for (size_t i = 0; i < 16; i += 4) {
+          if (src[i + 3] == 255u) memcpy(dst + i, src + i, 4);
+          else if (src[i + 3]) blend_pixel(dst + i, src + i);
+        }
+      }
 #else
-      for (; clip.x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
+      for (; row_x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
         uint64_t p2;
         memcpy(&p2, src, sizeof p2);
         if ((src[3] | src[7]) == 0u)
@@ -210,7 +269,7 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
         }
       }
 #endif
-      for (; xx < clip.x1; xx++, src += 4, dst += 4) {
+      for (; xx < row_x1; xx++, src += 4, dst += 4) {
         if (src[3] == 255u)
           memcpy(dst, src, 4u);
         else if (src[3])
@@ -219,8 +278,27 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
       continue;
     }
     if (!additive && untinted) {
-      int64_t xx = clip.x0;
-      for (; clip.x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
+      int64_t xx = row_x0;
+#if ((defined(__ARM_NEON) || defined(__aarch64__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(__SSE2__)
+      for (; row_x1 - xx >= 4; xx += 4, src += 16, dst += 16) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint32x4_t alphas = vshrq_n_u32(vreinterpretq_u32_u8(vld1q_u8(src)), 24);
+        uint32x2_t max2 = vpmax_u32(vget_low_u32(alphas), vget_high_u32(alphas));
+        if (vget_lane_u32(vpmax_u32(max2, max2), 0) == 0u) continue;
+#else
+        __m128i alphas = _mm_srli_epi32(_mm_loadu_si128((const __m128i *)src), 24);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(alphas, _mm_setzero_si128())) == 0xffff) continue;
+#endif
+        for (size_t i = 0; i < 16; i += 4) {
+          unsigned sa = div255(src[i + 3] * alpha_scale);
+          if (sa) {
+            uint8_t scaled[4] = {src[i], src[i + 1], src[i + 2], (uint8_t)sa};
+            blend_pixel(dst + i, scaled);
+          }
+        }
+      }
+#endif
+      for (; row_x1 - xx >= 2; xx += 2, src += 8, dst += 8) {
         if ((src[3] | src[7]) == 0u)
           continue;
         for (size_t i = 0; i < 8u; i += 4u) {
@@ -231,7 +309,7 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
           }
         }
       }
-      for (; xx < clip.x1; xx++, src += 4, dst += 4) {
+      for (; xx < row_x1; xx++, src += 4, dst += 4) {
         unsigned sa = div255(src[3] * alpha_scale);
         if (sa) {
           uint8_t scaled[4] = {src[0], src[1], src[2], (uint8_t)sa};
@@ -240,7 +318,7 @@ static void blit_rgba_scaled(tod_canvas *c, int64_t x, int64_t y,
       }
       continue;
     }
-    for (int64_t xx = clip.x0; xx < clip.x1; xx++, src += 4, dst += 4) {
+    for (int64_t xx = row_x0; xx < row_x1; xx++, src += 4, dst += 4) {
       unsigned sa = src[3];
       if (!sa)
         continue;
@@ -277,7 +355,7 @@ void tod_canvas_blit_rgba(tod_canvas *c, int32_t dst_x, int32_t dst_y,
                           uint8_t tint_r, uint8_t tint_g, uint8_t tint_b)
 {
   const uint8_t tint[] = {tint_r, tint_g, tint_b};
-  blit_rgba_scaled(c, dst_x, dst_y, src_rgba, src_w, src_h, src_stride, additive, 255u, tint);
+  blit_rgba_scaled(c, dst_x, dst_y, src_rgba, src_w, src_h, src_stride, additive, 255u, tint, NULL, NULL);
 }
 
 void tod_canvas_blit_rgba_alpha(tod_canvas *c, int32_t dst_x, int32_t dst_y,
@@ -286,7 +364,7 @@ void tod_canvas_blit_rgba_alpha(tod_canvas *c, int32_t dst_x, int32_t dst_y,
                                 uint8_t tint_r, uint8_t tint_g, uint8_t tint_b)
 {
   const uint8_t tint[] = {tint_r, tint_g, tint_b};
-  blit_rgba_scaled(c, dst_x, dst_y, src_rgba, src_w, src_h, src_stride, false, alpha_scale, tint);
+  blit_rgba_scaled(c, dst_x, dst_y, src_rgba, src_w, src_h, src_stride, false, alpha_scale, tint, NULL, NULL);
 }
 
 static void blit_s8_scaled(tod_canvas *c, int32_t canvas_x, int32_t canvas_y,
@@ -303,7 +381,8 @@ static void blit_s8_scaled(tod_canvas *c, int32_t canvas_x, int32_t canvas_y,
   const uint8_t tint[] = {tint_r, tint_g, tint_b};
   blit_rgba_scaled(c, (int64_t)canvas_x + img->offset_x,
                    (int64_t)canvas_y + img->offset_y, img->rgba, (int32_t)img->width,
-                   (int32_t)img->height, stride, additive, alpha_scale, tint);
+                   (int32_t)img->height, stride, additive, alpha_scale, tint,
+                   img->row_min_x, img->row_max_x);
 }
 
 void tod_canvas_blit_s8(tod_canvas *c, int32_t canvas_x, int32_t canvas_y,

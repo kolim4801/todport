@@ -342,12 +342,12 @@ static int check_options_view(void)
   static tod_game game;
   tod_canvas canvas;
   static const struct {
-    int w, h, first_y, last_slot_y, bottom_y;
+    int w, h, first_y, autoloot_y, last_slot_y, bottom_y;
     int dec_x, inc_x, save_x, load_x, resume_x, quit_x;
   } layouts[] = {
-    {320, 240,  35, 203, 215, 103, 253, 137, 221,  65, 185},
-    {640, 480,  55, 420, 445, 369, 569, 453, 537, 381, 501},
-    {800, 600, 100, 486, 525, 449, 649, 533, 617, 461, 581}
+    {320, 240, 32, 131, 197, 208, 103, 253, 137, 221,  65, 185},
+    {640, 480, 40, 265, 415, 440, 369, 569, 453, 537, 381, 501},
+    {800, 600, 77, 329, 489, 529, 449, 649, 533, 617, 461, 581}
   };
 
   CHECK(tod_world_view_init(&wv, NULL) == 0);
@@ -362,6 +362,7 @@ static int check_options_view(void)
     const struct { int x, y, row; tod_wv_modal_hit hit; } cases[] = {
       {layouts[i].dec_x, layouts[i].first_y, 0, TOD_WV_MOD_OPT_DEC},
       {layouts[i].inc_x, layouts[i].first_y, 0, TOD_WV_MOD_OPT_INC},
+      {layouts[i].inc_x, layouts[i].autoloot_y, TOD_OPT_AUTOLOOT, TOD_WV_MOD_OPT_INC},
       {layouts[i].save_x, layouts[i].last_slot_y, 4, TOD_WV_MOD_OPT_SAVE},
       {layouts[i].load_x, layouts[i].last_slot_y, 4, TOD_WV_MOD_OPT_LOAD},
       {layouts[i].resume_x, layouts[i].bottom_y, -1, TOD_WV_MOD_OPT_RESUME},
@@ -375,6 +376,9 @@ static int check_options_view(void)
       int row = -2;
       CHECK(tod_world_view_modal_hit(&wv, &game, w, h, cases[j].x,
                                     cases[j].y, &row) == cases[j].hit);
+      if (row != cases[j].row)
+        fprintf(stderr, "Options %dx%d case %zu: row %d, expected %d\n",
+                w, h, j, row, cases[j].row);
       CHECK(row == cases[j].row);
     }
     tod_canvas_free(&canvas);
@@ -402,6 +406,72 @@ static int check_options_view(void)
   return 0;
 }
 
+static int check_background_scroll(void)
+{
+  static tod_world_view wv;
+  static tod_game game;
+  tod_canvas canvas;
+  CHECK(tod_world_view_init(&wv, NULL) == 0);
+  tod_world_view_set_classic(&wv, true);
+  CHECK(tod_canvas_init(&canvas, 320, 240) == 0);
+  tod_game_init_synthetic(&game, 1, 320, 240);
+  game.level_loaded = true;
+  static const int moves[][2] = {{200, 200}, {-200, -200}, {200, -200}, {-200, 200}};
+  for (size_t i = 0; i < sizeof moves / sizeof moves[0]; ++i) {
+    game.cam_x = game.cam_y = 0;
+    wv.bg_valid = false;
+    tod_world_view_render(&wv, &canvas, &game);
+    CHECK(wv.bg_valid);
+    int32_t old_x = wv.bg_cam_x, old_y = wv.bg_cam_y;
+    game.cam_x = moves[i][0]; game.cam_y = moves[i][1];
+    tod_world_view_render(&wv, &canvas, &game);
+    CHECK(wv.bg_cam_x != old_x && wv.bg_cam_y != old_y);
+    size_t bytes = wv.bg_cache.stride * (size_t)wv.bg_cache.h;
+    uint8_t *copy = malloc(bytes);
+    CHECK(copy);
+    memcpy(copy, wv.bg_cache.rgba, bytes);
+    wv.bg_valid = false;
+    tod_world_view_render(&wv, &canvas, &game);
+    int same = memcmp(copy, wv.bg_cache.rgba, bytes) == 0;
+    free(copy);
+    CHECK(same);
+  }
+  tod_canvas_free(&canvas);
+  tod_world_view_shutdown(&wv);
+  tod_game_shutdown(&game);
+  return 0;
+}
+
+static int check_s8_spans(void)
+{
+  uint8_t pixels[5 * 4 * 4] = {0}, a[7 * 6 * 4], b[sizeof a];
+  uint16_t mins[] = {5, 1, 0, 3}, maxs[] = {0, 4, 5, 4};
+  for (size_t y = 1; y < 4; ++y)
+    for (size_t x = mins[y]; x < maxs[y]; ++x) {
+      uint8_t *p = pixels + (y * 5 + x) * 4;
+      p[0] = (uint8_t)(x * 37); p[1] = (uint8_t)(y * 51);
+      p[2] = 123; p[3] = (uint8_t)((x + y) % 3 == 0 ? 255 : 103);
+    }
+  tod_s8_image img = {.width = 5, .height = 4, .rgba = pixels,
+                      .rgba_size = sizeof pixels, .row_min_x = mins, .row_max_x = maxs};
+  tod_canvas ca = {.w = 7, .h = 6, .stride = 28, .rgba = a};
+  tod_canvas cb = {.w = 7, .h = 6, .stride = 28, .rgba = b};
+  for (int y = -3; y <= 5; ++y) for (int x = -4; x <= 6; ++x)
+    for (int mode = 0; mode < 4; ++mode) {
+      memset(a, 91, sizeof a); memcpy(b, a, sizeof a);
+      if (mode == 3) {
+        tod_canvas_blit_s8_alpha(&ca, x, y, &img, 117, 200, 255, 91);
+        tod_canvas_blit_rgba_alpha(&cb, x, y, pixels, 5, 4, 20, 117, 200, 255, 91);
+      } else {
+        uint8_t tint = mode == 2 ? 137 : 255;
+        tod_canvas_blit_s8(&ca, x, y, &img, mode == 1, tint, 255, 255);
+        tod_canvas_blit_rgba(&cb, x, y, pixels, 5, 4, 20, mode == 1, tint, 255, 255);
+      }
+      CHECK(memcmp(a, b, sizeof a) == 0);
+    }
+  return 0;
+}
+
 int main(void)
 {
   tod_scene a, b;
@@ -413,6 +483,8 @@ int main(void)
 
   CHECK(strcmp(tod_render_component(), "render") == 0);
   CHECK(check_options_view() == 0);
+  CHECK(check_background_scroll() == 0);
+  CHECK(check_s8_spans() == 0);
 
   /* bounded list: overflow drops are counted, never overwritten */
   tod_scene_init(&a);

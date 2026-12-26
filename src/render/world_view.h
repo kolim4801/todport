@@ -16,11 +16,13 @@ enum {
     TOD_WV_MAX_REX = 96,
     TOD_WV_MAX_REX_OPEN = 16,
     TOD_WV_REX_BUDGET_BYTES = (24u * 1024u * 1024u),
-    TOD_WV_FRAME_CACHE_SLOTS = 256,
-    TOD_WV_FRAME_HASH_CAP = 512,
+    TOD_WV_FRAME_CACHE_SLOTS = 512,
+    TOD_WV_FRAME_HASH_CAP = 1024,
     TOD_WV_FRAME_BUDGET_BYTES = (24u * 1024u * 1024u),
     TOD_WV_MAX_CHAR_CACHE = 48
 };
+
+typedef struct { float x, y, vy; uint8_t r, g, b, life, max_life; char text[32]; } tod_wv_float_text;
 
 typedef struct {
     char path[256];
@@ -60,12 +62,15 @@ typedef struct {
     bool loaded;
     tod_s8_image title_bg, title_logo;
     tod_s8_image hud_bg;
+    tod_s8_image dark_hud_bg;
     tod_s8_image life_orb[4];
     tod_s8_image mana_orb[4];
+    tod_s8_image dark_life_orb[4];
+    tod_s8_image dark_mana_orb[4];
     tod_s8_image life_rings;
     tod_s8_image mana_rings;
     tod_s8_image play_btn;
-    tod_s8_image spell_btn;
+    tod_s8_image spell_btn, spell_btns[TOD_SPELL_COUNT];
     tod_s8_image tactic_blank;
     tod_s8_image btn_daimyo[2];
     tod_s8_image btn_stats[2];
@@ -83,14 +88,15 @@ typedef struct {
     tod_s8_image heads[7][2];
     tod_s8_image enemy_bar_frame;
     tod_s8_image enemy_bar_fill;
-    tod_s8_image cursor_game;
+    tod_s8_image cursor_game, cursor_attack, cursor_hammer, cursor_quest, cursor_tao, cursor_warlord;
+    tod_s8_image cmd_rings[7], class_names[7];
     tod_s8_image inv_bg;
     tod_s8_image inv_hl;
     tod_s8_image stats_bg;
     tod_s8_image teleport_bg;
     tod_s8_image teleport_tabs[4];
     tod_s8_image teleport_icon_citadel;
-    tod_s8_image dialog_big;
+    tod_s8_image dialog_big, shogun_frame;
     tod_s8_image dialog_med;
     tod_s8_image prv_nxt_frame;
     tod_s8_image btn_prev;
@@ -100,6 +106,7 @@ typedef struct {
     tod_s8_image btn_cancel_l;
     tod_s8_image btn_cancel_r;
     tod_s8_image btn_edit, inv_wpn_katana, inv_wpn_bow, inv_wpn_staff, inv_arm_cloth, loot_gold, loot_hp, loot_ki, loot_katana, loot_armor;
+    tod_s8_image loot_bow, loot_helm, loot_component, loot_waystone, loot_uber, loot_antidote, loot_restorative;
     tod_s8_image btn_quest_notify[2], automap_team[2];
 } tod_wv_ui_art;
 
@@ -145,9 +152,9 @@ typedef enum {
 enum { TOD_WV_SAVE_SLOTS = 5 };
 enum {
     TOD_OPT_DISPLAY = 0, TOD_OPT_FULLSCREEN, TOD_OPT_VSYNC,
-    TOD_OPT_MASTER, TOD_OPT_MUSIC, TOD_OPT_SFX, TOD_OPT_MUTE, TOD_OPT_REVERB, TOD_OPT_PROMPTS,
-    TOD_OPT_SLOT_BASE = 9, TOD_OPT_RESUME = 14, TOD_OPT_QUIT = 15,
-    TOD_OPT_ROW_COUNT = 16
+    TOD_OPT_MASTER, TOD_OPT_MUSIC, TOD_OPT_SFX, TOD_OPT_MUTE, TOD_OPT_REVERB, TOD_OPT_PROMPTS, TOD_OPT_AUTOLOOT,
+    TOD_OPT_SLOT_BASE = 10, TOD_OPT_RESUME = 15, TOD_OPT_QUIT = 16,
+    TOD_OPT_ROW_COUNT = 17
 };
 
 typedef enum {
@@ -169,6 +176,7 @@ typedef struct {
     bool muted;
     int reverb_mode;
     tod_prompts_mode prompts_mode;
+    bool auto_loot;
     bool hardcore_locked;
     tod_wv_save_slot_info slots[TOD_WV_SAVE_SLOTS];
 } tod_wv_options_state;
@@ -207,12 +215,28 @@ typedef struct {
     uint32_t bg_transitions;
     uint64_t bg_sprite_hash;
     uint64_t bg_emlt_opened[8];
+    bool bg_static_valid, bg_static_has_dynamic;
+    uint64_t bg_static_hash;
+    uint8_t *bg_dynamic_ns;
+    size_t bg_dynamic_capacity;
+    void *sprite_bounds;
+    size_t sprite_bounds_capacity;
+    uint64_t bg_static_raw_hash;
     void *draw_queue;
+    uint64_t *topo_adj;
+    uint16_t *topo_indeg;
+    uint16_t *topo_order;
+    uint8_t *topo_done;
+    void *topo_out;
+    size_t topo_capacity;
     size_t frame_bytes;
     tod_wv_char_entry chars[TOD_WV_MAX_CHAR_CACHE];
     uint64_t use_seq;
     bool show_title;
     uint8_t title_view;
+    char *credits_text;
+    size_t credits_lines;
+    float credits_scroll;
     int8_t title_cursor;
     uint8_t selected_diff;
     char movie_paths[20][96];
@@ -234,13 +258,20 @@ typedef struct {
     tod_wv_prompt_state prompt_state;
     uint8_t portal_page;
     int32_t mouse_x, mouse_y;
+    bool alt_held;
     int8_t inv_target_hero;
     int8_t inv_cursor, stash_cursor;
     size_t last_msg_head;
     uint64_t last_msg_tick;
     tod_world_map automap;
     bool has_automap;
+    uint8_t automap_opacity;
     tod_wv_particle particles[TOD_WV_MAX_PARTICLES];
+    tod_wv_float_text ftext[24];
+    int32_t prev_hero_hp[TOD_GAME_PARTY], prev_hero_lvl[TOD_GAME_PARTY], prev_actor_hp[TOD_GAME_MAX_ACTORS];
+    bool ftext_primed;
+    uint32_t ftext_transitions;
+    uint64_t ftext_last_tick;
     uint32_t vfx_rng;
     uint64_t vfx_last_tick;
     uint32_t vfx_last_transitions;
@@ -248,7 +279,24 @@ typedef struct {
     bool classic_mode;
     uint32_t cutaway_id[TOD_WV_MAX_CUTAWAY];
     uint8_t cutaway_alpha[TOD_WV_MAX_CUTAWAY], cutaway_seen[TOD_WV_MAX_CUTAWAY];
+    uint8_t cutaway_hold[TOD_WV_MAX_CUTAWAY];
+    uint64_t cutaway_last_tick;
+    bool cutaway_tick_valid;
     size_t cutaway_count;
+    float smooth_cam_x, smooth_cam_y;
+    bool smooth_cam_valid;
+    int32_t view_cam_x, view_cam_y;
+    bool view_cam_valid;
+    uint64_t smooth_cam_ns;
+    uint32_t smooth_cam_transitions;
+    int32_t smooth_cam_w, smooth_cam_h;
+    uint64_t transition_fade_ns;
+    uint32_t transition_fade_last;
+    bool transition_fade_primed;
+    float smooth_hp_frac, smooth_ki_frac;
+    bool orb_smooth_valid;
+    uint8_t orb_smooth_hero;
+    uint64_t orb_smooth_ns;
     uint16_t *light_grid;
     size_t light_grid_cap;
     float interp_alpha;
@@ -268,6 +316,8 @@ typedef struct {
 } tod_world_view;
 
 int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, int32_t mx, int32_t my);
+void tod_world_view_open_credits(tod_world_view *wv);
+void tod_world_view_float_tick(tod_world_view *wv, const tod_game *g);
 int tod_world_view_init(tod_world_view *wv, const tod_vfs *vfs);
 void tod_world_view_shutdown(tod_world_view *wv);
 void tod_world_view_capture_prev(tod_world_view *wv, const tod_game *g);

@@ -326,6 +326,9 @@ static int test_pad_commands(void)
   FEED(&in, ev_pad_axis(7, 1, 0));
   CHECK(s1->move_x == 0.0f && s1->move_y == 0.0f);
   CHECK(!(s1->buttons & ABIT(TOD_ACT_GAME_MOVE)));
+  FEED(&in, ev_pad_axis(7, 0, 16384));
+  CHECK(FEQ(s1->move_x, (1.0f / 3.0f) * (0.65f + 0.35f / 3.0f)));
+  FEED(&in, ev_pad_axis(7, 0, 0));
   FEED(&in, ev_pad_btn(7, 6, 0)); /* release start */
   tod_input_new_frame(&in);
   CHECK(s1->buttons == 0 && s1->pressed == 0);
@@ -591,6 +594,20 @@ static int test_gate_regressions(void)
     tod_input_load_bindings(&in, &s2);
     FEED(&in, ev_key(TOD_KEY_W, 0)); /* release after the unbind */
     CHECK(!(c->buttons & ABIT(TOD_ACT_GAME_MOVE)));
+  }
+
+  /* Wheel events accumulate until consumed, including across input frames. */
+  tod_input_init(&in);
+  {
+    tod_event wheel = {0};
+    wheel.type = TOD_EV_MOUSE_WHEEL;
+    wheel.value = 3;
+    CHECK(tod_input_handle_event(&in, &wheel) == 1);
+    tod_input_new_frame(&in);
+    wheel.value = -1;
+    CHECK(tod_input_handle_event(&in, &wheel) == 1);
+    CHECK(tod_input_take_wheel(&in) == 2);
+    CHECK(tod_input_take_wheel(&in) == 0);
   }
 
   /* 8. same-frame key/mouse down+up latches per-frame pressed flags */

@@ -91,7 +91,7 @@ static int test_render(const tod_game *g)
     {
         int row = -1;
         int32_t step = wv->font.glyph_h + 3;
-        int32_t height = (TOD_GAME_INV_MAX / 2 + 2) * step + 8;
+        int32_t height = (TOD_GAME_INV_MAX / 2 + 3) * step + 8;
         int32_t top = height < 480 ? (480 - height) / 2 : 0;
         wv->ui.loaded = true;
         wv->show_inv = true;
@@ -397,6 +397,10 @@ static int test_save(const tod_game *g)
     CHECK(tod_platform_write_atomic("/./tmp/forbidden_tod_save.dat", "x", 1) != 0);
     CHECK(tod_platform_write_atomic("//tmp/forbidden_tod_save.dat", "x", 1) != 0);
     CHECK(tod_game_save_encode(g, &buf, &len) == 0);
+    char level[64]; int hero_level; uint64_t gold;
+    CHECK(tod_game_save_peek_summary(buf, len, level, sizeof level, &hero_level, &gold) == 0);
+    CHECK(strcmp(level, g->level_name) == 0 && gold == (uint64_t)g->gold &&
+          hero_level == (g->active_hero < TOD_GAME_PARTY ? g->party[g->active_hero].level : 1));
     uint64_t d0 = tod_game_digest(g);
     CHECK(len >= CANVAS_W_OFFSET + sizeof invalid_canvas_w && memcmp(buf, "TODSAV01", 8) == 0);
     const char *dirs[] = {TOD_TEST_TMP_DIR};
@@ -538,6 +542,101 @@ cleanup:
     return result;
 }
 
+static int test_containers(void)
+{
+    int result = 1;
+    tod_game *g = calloc(1, sizeof *g);
+    CHECK(g);
+    tod_game_init_synthetic(g, 7, 640, 480);
+    g->lex.resources = calloc(2, sizeof *g->lex.resources);
+    g->lex.sprites = calloc(2, sizeof *g->lex.sprites);
+    CHECK(g->lex.resources && g->lex.sprites);
+    g->lex.res_count = g->lex.sprite_count = 2;
+    snprintf(g->lex.resources[0].name, sizeof g->lex.resources[0].name, "CHEST");
+    snprintf(g->lex.resources[1].name, sizeof g->lex.resources[1].name, "Barrel");
+    g->level_loaded = true;
+    g->actor_count = 0;
+    g->walk.width = g->walk.height = 100;
+    g->walk.grid_bytes = 1250;
+    g->walk.grid = calloc(g->walk.grid_bytes, 1);
+    CHECK(g->walk.grid);
+    g->stripped.uv_bbox[0] = -100; g->stripped.uv_bbox[3] = 100;
+    g->has_walk = true;
+    tod_game_hero *h = &g->party[g->active_hero];
+    h->x = 100 * FP; h->y = 100 * FP;
+    g->lex.sprites[0] = (tod_world_lex_sprite){.x=150, .y=100, .res_idx=0, .emlt_id=0};
+    int32_t gx, gy;
+    tod_world_walk_world_to_cell(&g->walk, &g->stripped, 116, 100, &gx, &gy);
+    size_t wall_bit = (size_t)gy * g->walk.width + (size_t)gx;
+    g->walk.grid[wall_bit >> 3] |= (uint8_t)(1u << (wall_bit & 7));
+    tod_game_cmd blocked_cmd = idle;
+    blocked_cmd.interact_pressed = true;
+    tod_game_tick(g, &blocked_cmd);
+    CHECK((g->emlt_opened[0] & 1) == 0);
+    g->walk.grid[wall_bit >> 3] &= (uint8_t)~(1u << (wall_bit & 7));
+    tod_world_walk_world_to_cell(&g->walk, &g->stripped, 150, 100, &gx, &gy);
+    size_t container_bit = (size_t)gy * g->walk.width + (size_t)gx;
+    g->walk.grid[container_bit >> 3] |= (uint8_t)(1u << (container_bit & 7));
+    for (int i = 0; i < 2; ++i) {
+        g->lex.sprites[i] = (tod_world_lex_sprite){.x=150, .y=100, .res_idx=(uint32_t)i, .emlt_id=i};
+        tod_game_cmd cmd = idle;
+        cmd.interact_pressed = true;
+        tod_game_tick(g, &cmd);
+        CHECK((g->emlt_opened[0] & (UINT64_C(1) << i)) != 0);
+        size_t count = 0;
+        for (size_t j = 0; j < TOD_GAME_MAX_LOOT; ++j) count += g->loot[j].active;
+        CHECK(count >= (size_t)i + 1 && count <= (size_t)(i + 1) * 2);
+    }
+    result = 0;
+cleanup:
+    if (g) { tod_game_shutdown(g); free(g); }
+    return result;
+}
+
+static int test_auto_loot(void)
+{
+    int result = 1;
+    tod_game *g = calloc(1, sizeof *g);
+    CHECK(g);
+    tod_game_init_synthetic(g, 42, 640, 480);
+    g->actor_count = 0;
+    int32_t x = (int32_t)(g->party[0].x / FP), y = (int32_t)(g->party[0].y / FP);
+    g->loot[0] = (tod_game_loot){.active = true, .kind = TOD_LOOT_GOLD,
+        .x = x + 36, .y = y, .amount = 1};
+    g->loot[1] = (tod_game_loot){.active = true, .kind = TOD_LOOT_SWORD,
+        .x = x + 36, .y = y, .amount = 1};
+    int32_t initial_gold = g->gold;
+    tod_game_cmd cmd = idle;
+    cmd.auto_loot_mode = TOD_AUTOLOOT_OFF;
+    tod_game_tick(g, &cmd);
+    CHECK(g->loot[0].active && g->loot[1].active && g->gold == initial_gold);
+    cmd.pickup_pressed = true;
+    tod_game_tick(g, &cmd);
+    CHECK(!g->loot[0].active && !g->loot[1].active && g->gold == initial_gold + 1);
+
+    const tod_loot_kind kinds[] = {TOD_LOOT_GOLD, TOD_LOOT_HP_POTION, TOD_LOOT_KI_POTION,
+        TOD_LOOT_ANTIDOTE, TOD_LOOT_RESTORATIVE, TOD_LOOT_SWORD, TOD_LOOT_ARMOR, TOD_LOOT_GOLD};
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; ++i)
+        g->loot[i] = (tod_game_loot){.active = true, .kind = kinds[i],
+            .x = x + (i == 7 ? 43 : i == 5 ? 36 : 42), .y = y, .amount = 1};
+    int32_t gold = g->gold, hp = g->health_potions, ki = g->ki_potions;
+    int32_t antidote = g->antidote_potions, restorative = g->restorative_potions;
+    tod_game_item inv[TOD_GAME_INV_MAX];
+    memcpy(inv, g->inv, sizeof inv);
+    cmd = idle;
+    cmd.auto_loot_mode = TOD_AUTOLOOT_CONSUMABLES;
+    tod_game_tick(g, &cmd);
+    for (size_t i = 0; i < 5; ++i) CHECK(!g->loot[i].active);
+    for (size_t i = 5; i < 8; ++i) CHECK(g->loot[i].active);
+    CHECK(g->gold == gold + 1 && g->health_potions == hp + 1 && g->ki_potions == ki + 1);
+    CHECK(g->antidote_potions == antidote + 1 && g->restorative_potions == restorative + 1);
+    CHECK(memcmp(inv, g->inv, sizeof inv) == 0);
+    result = 0;
+cleanup:
+    if (g) { tod_game_shutdown(g); free(g); }
+    return result;
+}
+
 int main(void)
 {
     int result = 1;
@@ -550,6 +649,8 @@ int main(void)
     CHECK(test_render(g) == 0);
     CHECK(test_gameplay(g) == 0);
     CHECK(test_save(g) == 0);
+    CHECK(test_containers() == 0);
+    CHECK(test_auto_loot() == 0);
     result = 0;
 cleanup:
     tod_window_set_cursor_visible(true);

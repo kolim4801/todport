@@ -153,6 +153,7 @@ typedef enum {
   TOD_KEY_RSHIFT, TOD_KEY_LALT, TOD_KEY_C, TOD_KEY_L, TOD_KEY_M, TOD_KEY_R, TOD_KEY_V, TOD_KEY_X,
   TOD_KEY_F11, TOD_KEY_F12,
   TOD_KEY_B, TOD_KEY_F, TOD_KEY_N, TOD_KEY_T, TOD_KEY_Y, TOD_KEY_5, TOD_KEY_6, TOD_KEY_7,
+  TOD_KEY_RALT, TOD_KEY_F2, TOD_KEY_F3, TOD_KEY_F4,
   TOD_KEY_COUNT
 } tod_key;
 
@@ -195,11 +196,13 @@ int tod_event_overflow(void);
 size_t tod_event_pads(uint32_t *ids, size_t max);
 /* Controller name for an open instance id, NULL when unknown. */
 const char *tod_event_pad_name(uint32_t id);
+void tod_platform_rumble(uint32_t device_id, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms);
 
 /* --- SDL2 window -------------------------------------------------------- */
 typedef struct {
   void *window; /* SDL_Window* — opaque handle */
   int width, height;
+  bool fullscreen_exclusive;
 } tod_window;
 
 /* 0 on success, -1 on failure (logged via tod_log). Honours
@@ -212,6 +215,7 @@ void tod_window_shutdown(tod_window *w);
 int tod_window_pump_events(void);
 void tod_window_set_cursor_visible(bool visible);
 void tod_window_set_fullscreen(tod_window *w, bool on);
+void tod_window_set_fullscreen_mode(tod_window *w, bool exclusive);
 bool tod_window_is_fullscreen(const tod_window *w);
 
 #endif

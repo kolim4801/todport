@@ -614,6 +614,27 @@ tod_s8_status tod_s8_decode_frame(const tod_s8 *s8, uint16_t frame_index,
     }
   }
 
+  uint16_t *row_min_x = NULL;
+  if (out_h) {
+    row_min_x = malloc((size_t)out_h * 2u * sizeof(*row_min_x));
+    if (!row_min_x) {
+      free(rgba);
+      return TOD_S8_ERR_NOMEM;
+    }
+    uint16_t *row_max_x = row_min_x + out_h;
+    for (uint32_t y = 0; y < out_h; ++y) {
+      uint32_t first = out_w, last = 0;
+      for (uint32_t x = 0; x < out_w; ++x) {
+        if (rgba[((size_t)y * out_w + x) * 4u + 3u]) {
+          if (first == out_w) first = x;
+          last = x + 1u;
+        }
+      }
+      row_min_x[y] = (uint16_t)first;
+      row_max_x[y] = (uint16_t)last;
+    }
+  }
+
   *out_img = (tod_s8_image){
     .width = out_w,
     .height = out_h,
@@ -623,6 +644,8 @@ tod_s8_status tod_s8_decode_frame(const tod_s8 *s8, uint16_t frame_index,
     .offset_y = full_canvas ? 0u : info.rect.top,
     .rgba = rgba,
     .rgba_size = pixels * 4u,
+    .row_min_x = row_min_x,
+    .row_max_x = row_min_x ? row_min_x + out_h : NULL,
   };
   return TOD_S8_OK;
 }
@@ -631,6 +654,7 @@ void tod_s8_image_free(tod_s8_image *img)
 {
   if (img) {
     free(img->rgba);
+    free(img->row_min_x);
     *img = (tod_s8_image){0};
   }
 }

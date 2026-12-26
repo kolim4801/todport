@@ -193,6 +193,10 @@ target_compile_options(tod_test_bink PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(tod_test_bink PRIVATE tod_fmt tod_vfs tod_core)
 add_test(NAME bink COMMAND tod_test_bink)
 
+add_executable(tod_test_bink_yuv test_bink_yuv.c)
+target_include_directories(tod_test_bink_yuv PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME bink_yuv COMMAND tod_test_bink_yuv)
+
 add_executable(tod_test_orig_save test_orig_save.c)
 target_include_directories(tod_test_orig_save PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(tod_test_orig_save PRIVATE -Wall -Wextra -Wpedantic)

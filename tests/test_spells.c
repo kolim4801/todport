@@ -32,6 +32,7 @@ static int test_spells(tod_game *g)
         "Leader", "Archer", "Brick", "Ninja", "Wizard", "Swordsman", "Berserker"
     };
     tod_spell_catalog defaults;
+    CHECK(TOD_SPELL_COUNT == 24);
     tod_spells_init_defaults(&defaults);
     for (size_t cls = 0; cls < sizeof classes / sizeof classes[0]; ++cls) {
         tod_game_hero hero = {0};
@@ -63,6 +64,22 @@ static int test_spells(tod_game *g)
     int hp = g->actors[0].hp;
     for (int i = 0; i < 15; ++i) tod_spells_tick_statuses(g);
     CHECK(g->actors[0].hp < hp);
+    h->hp = h->max_hp; h->status.poison_ticks = 60; h->status.poison_dmg = 20;
+    h->status.resist[TOD_ELEM_WATER] = 50;
+    g->actors[0].status = (tod_status_effects){.poison_ticks = 60, .poison_dmg = 20};
+    hp = g->actors[0].hp;
+    tod_spells_tick_statuses(g);
+    CHECK(h->hp == h->max_hp - 10 && g->actors[0].hp == hp - 20);
+    for (int i = 0; i < 59; ++i) tod_spells_tick_statuses(g);
+    CHECK(!h->status.poison_ticks && !h->status.poison_dmg);
+    CHECK(!g->actors[0].status.poison_ticks && !g->actors[0].status.poison_dmg);
+    enemies(g, 1);
+    g->actors[0].hp = 1; g->actors[0].xp_reward = 7;
+    g->actors[0].status = (tod_status_effects){.poison_ticks = 30, .poison_dmg = 20, .poison_owner = 1};
+    int32_t xp = g->party[1].xp;
+    tod_spells_tick_statuses(g);
+    CHECK(!g->actors[0].alive && g->party[1].xp == xp + 7);
+    h->status.resist[TOD_ELEM_WATER] = 0;
     enemies(g, 1); ready(g, TOD_SPELL_LIGHTNING);
     CHECK(tod_spells_cast(g, 0, TOD_SPELL_LIGHTNING, (int32_t)(g->actors[0].x / FP), (int32_t)(h->y / FP)));
     CHECK(g->projs[0].active && g->projs[0].shock_ticks == 60);
@@ -102,6 +119,28 @@ static int test_spells(tod_game *g)
     enemies(g, 1); ready(g, TOD_SPELL_TERROR);
     CHECK(tod_spells_cast(g, 0, TOD_SPELL_TERROR, 0, 0));
     x = g->actors[0].x; tod_game_tick(g, &idle); CHECK(g->actors[0].x > x);
+    const tod_spell_id aoe[] = {TOD_SPELL_WATER_WAVE, TOD_SPELL_FIRE_SPIRAL, TOD_SPELL_LIGHTNING_WAVE};
+    for (size_t i = 0; i < sizeof aoe / sizeof aoe[0]; ++i) {
+        enemies(g, 1); ready(g, aoe[i]);
+        CHECK(tod_spells_cast(g, 0, aoe[i], (int32_t)(g->actors[0].x / FP), (int32_t)(h->y / FP)));
+        tod_status_effects *s = &g->actors[0].status;
+        CHECK((i == 0 ? s->freeze_ticks : i == 1 ? s->burn_ticks : s->shock_ticks) ==
+              g->spells.defs[aoe[i]].duration_ticks);
+    }
+    const tod_spell_id leech[] = {TOD_SPELL_LEECH_HEALTH, TOD_SPELL_LEECH_KI};
+    for (size_t i = 0; i < sizeof leech / sizeof leech[0]; ++i) {
+        enemies(g, 1); ready(g, leech[i]);
+        h->hp = h->max_hp / 2;
+        CHECK(tod_spells_cast(g, 0, leech[i], (int32_t)(g->actors[0].x / FP), (int32_t)(h->y / FP)));
+        if (i == 1) h->ki = 0;
+        int32_t before = i == 0 ? h->hp : h->ki;
+        for (int tick = 0; tick < 10 && g->actors[0].hp == 1000; ++tick) tod_game_tick(g, &idle);
+        CHECK(g->actors[0].hp < 1000 && (i == 0 ? h->hp : h->ki) > before);
+    }
+    ready(g, TOD_SPELL_DOUBLE_SPEED); CHECK(tod_spells_cast(g, 0, TOD_SPELL_DOUBLE_SPEED, 0, 0));
+    CHECK(h->status.haste_ticks == g->spells.defs[TOD_SPELL_DOUBLE_SPEED].duration_ticks);
+    ready(g, TOD_SPELL_BOOST_ARMOR); CHECK(tod_spells_cast(g, 0, TOD_SPELL_BOOST_ARMOR, 0, 0));
+    CHECK(h->status.shield_ticks == g->spells.defs[TOD_SPELL_BOOST_ARMOR].duration_ticks);
     return 0;
 }
 
@@ -113,6 +152,8 @@ static int test_save(tod_game *g, tod_game *loaded)
     g->party[0].spell_points = 4; g->party[0].selected_spell = TOD_SPELL_HEAL;
     g->party[0].status.freeze_ticks = 42; g->actors[0].status.burn_ticks = 31;
     g->actors[0].status.burn_dmg = 2; g->actors[0].status.burn_owner = 0;
+    g->actors[0].status.poison_ticks = 30; g->actors[0].status.poison_dmg = 5;
+    g->actors[0].status.poison_owner = 2;
     CHECK(tod_game_save_encode(g, &buf, &len) == 0);
     memset(&loaded->spells, 0, sizeof loaded->spells);
     int rc = tod_game_save_decode(loaded, buf, len); free(buf);
@@ -121,6 +162,7 @@ static int test_save(tod_game *g, tod_game *loaded)
     CHECK(loaded->party[0].spell_lvl[TOD_SPELL_HEAL] == 3 && loaded->party[0].spell_points == 4);
     CHECK(loaded->party[0].selected_spell == TOD_SPELL_HEAL && loaded->party[0].status.freeze_ticks == 42);
     CHECK(loaded->actors[0].status.burn_ticks == 31 && loaded->actors[0].status.burn_dmg == 2);
+    CHECK(loaded->actors[0].status.poison_ticks == 30 && loaded->actors[0].status.poison_dmg == 5 && loaded->actors[0].status.poison_owner == 2);
     return 0;
 }
 

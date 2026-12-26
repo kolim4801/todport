@@ -89,6 +89,54 @@ static bool ci_eq(const char *a, const char *b)
     while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
     return *a == '\0' && *b == '\0';
 }
+static bool tod_seq_load_vfs(const tod_vfs *vfs, const char *path, tod_seq_table *table)
+{
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (tod_vfs_read_all(vfs, path, 1024 * 1024, &buf, &len) != TOD_VFS_OK) return false;
+    bool ok = tod_seq_parse(buf, len, table);
+    free(buf);
+    return ok;
+}
+void tod_quests_personal_summary(const tod_vfs *vfs, const char *hero_id, char *out, size_t out_cap)
+{
+    static const char *const classes[] = {"Leader", "Swordsman", "Archer", "Wizard", "Berserker", "Brick", "Ninja"};
+    static const char *const fallback[] = {
+        "Lead the clan against the Dark Warlord", "Defend the clan with your sword",
+        "Protect the clan with your bow", "Aid the clan with your magic",
+        "Fight the demons threatening the clan", "Guard the clan against its enemies",
+        "Strike against the clan's enemies"
+    };
+    static const tod_vfs *cached_vfs;
+    static char summaries[7][200];
+    static bool attempted;
+    if (!out || !out_cap) return;
+    out[0] = '\0';
+    size_t cls = 0;
+    while (cls < 7 && !ci_eq(hero_id, classes[cls])) ++cls;
+    if (cls == 7) return;
+    if (vfs && (!attempted || cached_vfs != vfs)) {
+        tod_seq_table table;
+        memset(summaries, 0, sizeof summaries);
+        cached_vfs = vfs;
+        attempted = true;
+        if (tod_seq_load_vfs(vfs, "Quests/PersonalQuests.seq", &table)) {
+            for (size_t i = 0; i < 7; ++i) {
+                const tod_seq_line *line = tod_seq_find(&table, classes[i]);
+                if (line) snprintf(summaries[i], sizeof summaries[i], "%s", line->text);
+            }
+        }
+    }
+    const char *s = vfs && cached_vfs == vfs && summaries[cls][0] ? summaries[cls] : fallback[cls];
+    size_t n = 0;
+    while (*s && n + 1 < out_cap) {
+        unsigned char c = (unsigned char)*s++;
+        if (isspace(c)) { if (n && out[n - 1] != ' ') out[n++] = ' '; }
+        else if (!iscntrl(c)) out[n++] = (char)c;
+    }
+    if (n && out[n - 1] == ' ') --n;
+    out[n] = '\0';
+}
 static bool show_script(tod_game *g, const char *key, const char *speaker)
 {
     uint8_t *buf = NULL;

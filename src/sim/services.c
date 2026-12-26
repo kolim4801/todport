@@ -21,6 +21,7 @@ static void clear_negative(tod_game_hero *h)
     h->status.burn_ticks = h->status.freeze_ticks = 0;
     h->status.shock_ticks = h->status.terror_ticks = 0;
     h->status.burn_dmg = 0;
+    h->status.poison_ticks = 0; h->status.poison_dmg = 0;
 }
 static void clear_swap_state(tod_game_hero *h)
 {
@@ -132,6 +133,23 @@ bool tod_services_exec(tod_game *g, uint8_t op, uint8_t a, uint8_t b)
         for (size_t i = 0; i < TOD_GAME_ROSTER_MAX; ++i) tod_game_recompute_hero_gear(g, i);
         g->inv[b] = (tod_game_item){.equipped_by = -1, .codex_id = UINT8_MAX}; g->gold -= 60; return true;
     }
+    if (op == TOD_SVC_SMITH_SOCKET) {
+        if (a >= TOD_GAME_INV_MAX || b >= TOD_GAME_INV_MAX || a == b || !gear(&g->inv[a]) ||
+            !g->inv[b].occupied || g->inv[b].kind != TOD_LOOT_COMPONENT || g->gold < 75) return false;
+        tod_game_item *it = &g->inv[a];
+        int32_t *bonus = it->kind == TOD_LOOT_ARMOR ? &it->bonus_arm : &it->bonus_dmg;
+        *bonus = bounded((int64_t)*bonus + 5, INT32_MIN, INT32_MAX);
+        it->value = bounded((int64_t)it->value + 40, INT32_MIN, INT32_MAX);
+        if (!it->affix_tag[0]) memcpy(it->affix_tag, "Socketed", 9);
+        if (it->equipped_by >= 0 && it->equipped_by < TOD_GAME_ROSTER_MAX)
+            tod_game_recompute_hero_gear(g, (size_t)it->equipped_by);
+        g->inv[b] = (tod_game_item){.equipped_by = -1, .codex_id = UINT8_MAX};
+        g->gold -= 75;
+        if (g->audio_event_count < TOD_GAME_AUDIO_MAX)
+            g->audio_events[g->audio_event_count++] = (tod_game_audio_ev){.kind = TOD_AUD_EV_EQUIP};
+        tod_game_push_msg(g, "Blacksmith socketed gear");
+        return true;
+    }
     if (op == TOD_SVC_SMITH_SELL) {
         if (a >= TOD_GAME_INV_MAX || !g->inv[a].occupied || g->inv[a].equipped_by >= 0) return false;
         int32_t value = g->inv[a].value / 2; if (value < 10) value = 10;
@@ -153,12 +171,23 @@ bool tod_services_exec(tod_game *g, uint8_t op, uint8_t a, uint8_t b)
         if (*count >= 99 || g->gold < cost) return false;
         ++*count; g->gold -= cost; return true;
     }
+    if (op == TOD_SVC_PRIEST_BUY_ANTIDOTE || op == TOD_SVC_PRIEST_BUY_RESTORATIVE) {
+        int32_t *count = op == TOD_SVC_PRIEST_BUY_ANTIDOTE ? &g->antidote_potions : &g->restorative_potions;
+        int32_t cost = op == TOD_SVC_PRIEST_BUY_ANTIDOTE ? 35 : 120;
+        if (*count >= 99 || g->gold < cost) return false;
+        ++*count; g->gold -= cost; return true;
+    }
     if (op == TOD_SVC_PRIEST_OFFERING) {
         if (g->gold < 100) return false;
         g->gold -= 100;
         for (size_t i = 0; i < TOD_GAME_PARTY; ++i) if (g->party[i].alive) {
-            g->party[i].status.shield_ticks = 600; g->party[i].status.shield_power = 25;
+            tod_game_hero *h = &g->party[i];
+            if (h->status.shield_ticks < 900) h->status.shield_ticks = 900;
+            if (h->status.shield_power < 8) h->status.shield_power = 8;
+            if (h->status.haste_ticks < 450) h->status.haste_ticks = 450;
+            h->status.poison_ticks = 0; h->status.poison_dmg = 0;
         }
+        tod_game_push_msg(g, "Shrine Blessing bestowed on clan!");
         if (g->audio_event_count < TOD_GAME_AUDIO_MAX) {
             tod_game_audio_ev *ev = &g->audio_events[g->audio_event_count++];
             *ev = (tod_game_audio_ev){.kind = TOD_AUD_EV_PORTAL};

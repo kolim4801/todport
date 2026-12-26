@@ -65,6 +65,8 @@ typedef struct tod_s8_image {
     uint16_t offset_y;
     uint8_t *rgba;
     size_t rgba_size;
+    uint16_t *row_min_x;
+    uint16_t *row_max_x;
 } tod_s8_image;
 
 typedef struct tod_s8 tod_s8;

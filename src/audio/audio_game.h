@@ -21,5 +21,7 @@ void tod_audio_play_ui_click(tod_audio_system *sys, bool select);
 void tod_audio_play_level_music(tod_audio_system *sys, const tod_world_ini *ini,
                                 const char *level_name);
 void tod_audio_consume_game_events(tod_audio_system *sys, tod_game *g);
+/* Drop borrowed paths when the audio system releases its VFS. */
+void tod_audio_forget_game_paths(const tod_vfs *vfs);
 
 #endif

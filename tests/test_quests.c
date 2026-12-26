@@ -6,6 +6,9 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
 {
+    char summary[200];
+    tod_quests_personal_summary(NULL, "Leader", summary, sizeof summary); CHECK(summary[0]);
+    tod_quests_personal_summary(NULL, "Wizard", summary, sizeof summary); CHECK(summary[0]);
     const char seq[] = "NPC { szText = \"^2Hello\" szFile = \"Mori\\voice.wav\" }";
     const char bad[] = "NPC { szText = \"unterminated";
     tod_seq_table table;

@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "render/world_view.h"
 #include "render/render.h"
+#include "platform/platform.h"
 #include "vfs/vfs_hash.h"
 
 #include <ctype.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,9 @@
 
 #if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(__BIG_ENDIAN__)
 #include <arm_neon.h>
+#endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 static size_t wv_frame_hash_slot(uint64_t key)
@@ -67,9 +72,12 @@ static void wv_ui_free(tod_wv_ui_art *ui)
     tod_s8_image_free(&ui->title_bg);
     tod_s8_image_free(&ui->title_logo);
     tod_s8_image_free(&ui->hud_bg);
+    tod_s8_image_free(&ui->dark_hud_bg);
     for (size_t i = 0; i < 4; ++i) {
         tod_s8_image_free(&ui->life_orb[i]);
         tod_s8_image_free(&ui->mana_orb[i]);
+        tod_s8_image_free(&ui->dark_life_orb[i]);
+        tod_s8_image_free(&ui->dark_mana_orb[i]);
         tod_s8_image_free(&ui->hilite[i]);
         tod_s8_image_free(&ui->belt_jars[i]);
         tod_s8_image_free(&ui->teleport_tabs[i]);
@@ -78,6 +86,8 @@ static void wv_ui_free(tod_wv_ui_art *ui)
     tod_s8_image_free(&ui->mana_rings);
     tod_s8_image_free(&ui->play_btn);
     tod_s8_image_free(&ui->spell_btn);
+    for (size_t i = 0; i < TOD_SPELL_COUNT; ++i)
+        tod_s8_image_free(&ui->spell_btns[i]);
     tod_s8_image_free(&ui->tactic_blank);
     for (size_t i = 0; i < 2; ++i) {
         tod_s8_image_free(&ui->btn_daimyo[i]);
@@ -94,18 +104,26 @@ static void wv_ui_free(tod_wv_ui_art *ui)
     tod_s8_image_free(&ui->pot_hp);
     tod_s8_image_free(&ui->pot_ki);
     for (size_t i = 0; i < 7; ++i) {
+        tod_s8_image_free(&ui->cmd_rings[i]);
+        tod_s8_image_free(&ui->class_names[i]);
         tod_s8_image_free(&ui->heads[i][0]);
         tod_s8_image_free(&ui->heads[i][1]);
     }
     tod_s8_image_free(&ui->enemy_bar_frame);
     tod_s8_image_free(&ui->enemy_bar_fill);
     tod_s8_image_free(&ui->cursor_game);
+    tod_s8_image_free(&ui->cursor_attack);
+    tod_s8_image_free(&ui->cursor_hammer);
+    tod_s8_image_free(&ui->cursor_quest);
+    tod_s8_image_free(&ui->cursor_tao);
+    tod_s8_image_free(&ui->cursor_warlord);
     tod_s8_image_free(&ui->inv_bg);
     tod_s8_image_free(&ui->inv_hl);
     tod_s8_image_free(&ui->stats_bg);
     tod_s8_image_free(&ui->teleport_bg);
     tod_s8_image_free(&ui->teleport_icon_citadel);
     tod_s8_image_free(&ui->dialog_big);
+    tod_s8_image_free(&ui->shogun_frame);
     tod_s8_image_free(&ui->dialog_med);
     tod_s8_image_free(&ui->prv_nxt_frame);
     tod_s8_image_free(&ui->btn_prev);
@@ -124,6 +142,13 @@ static void wv_ui_free(tod_wv_ui_art *ui)
     tod_s8_image_free(&ui->loot_ki);
     tod_s8_image_free(&ui->loot_katana);
     tod_s8_image_free(&ui->loot_armor);
+    tod_s8_image_free(&ui->loot_bow);
+    tod_s8_image_free(&ui->loot_helm);
+    tod_s8_image_free(&ui->loot_component);
+    tod_s8_image_free(&ui->loot_waystone);
+    tod_s8_image_free(&ui->loot_uber);
+    tod_s8_image_free(&ui->loot_antidote);
+    tod_s8_image_free(&ui->loot_restorative);
     tod_s8_image_free(&ui->btn_quest_notify[0]);
     tod_s8_image_free(&ui->btn_quest_notify[1]);
     tod_s8_image_free(&ui->automap_team[0]);
@@ -133,6 +158,43 @@ static void wv_ui_free(tod_wv_ui_art *ui)
 
 static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
 {
+    static const char *const spell_paths[TOD_SPELL_COUNT] = {
+        "Interface/SpellButtons/Fire/ANIM_FireBall/FireBolt1.s8",
+        "Interface/SpellButtons/Fire/ANIM_FireBolt/FireBall1.s8",
+        "Interface/SpellButtons/Fire/ANIM_FireRing/FireISpiral1.s8",
+        "Interface/SpellButtons/Fire/ANIM_FlameWall/FireWall1.s8",
+        "Interface/SpellButtons/Water/ANIM_IceBall/IceBolt1.s8",
+        "Interface/SpellButtons/Water/ANIM_IceFreeze/IceFreeze1.s8",
+        "Interface/SpellButtons/Water/ANIM_WaterShield/WaterShield1.s8",
+        "Interface/SpellButtons/Earth/ANIM_LavaBall/LavaBall1.s8",
+        "Interface/SpellButtons/Earth/ANIM_LavaWall/LavaWall1.s8",
+        "Interface/SpellButtons/Earth/ANIM_EarthGuardian/EarthGuard1.s8",
+        "Interface/SpellButtons/Lightning/ANIM_LightningBolt/LightBolt1.s8",
+        "Interface/SpellButtons/Lightning/ANIM_ChainLightning/ChainLight1.s8",
+        "Interface/SpellButtons/Water/ANIM_WaterHeal/WaterHeal1.s8",
+        "Interface/SpellButtons/Water/ANIM_KiShield/KiShield1.s8",
+        "Interface/SpellButtons/Water/ANIM_WaterReflection/WaterReflect1.s8",
+        "Interface/SpellButtons/Water/ANIM_Terror/Terror1.s8",
+        "Interface/SpellButtons/Fire/ANIM_FireSpiral/FireIRing1.s8",
+        "Interface/SpellButtons/Water/ANIM_WaterWave/WaterWave1.s8",
+        "Interface/SpellButtons/Earth/ANIM_EarthSpears/EarthSpears1.s8",
+        "Interface/SpellButtons/Lightning/ANIM_LightningWave/LightWave1.s8",
+        "Interface/SpellButtons/Water/ANIM_HealLeech/HealLeech1.s8",
+        "Interface/SpellButtons/Earth/ANIM_Kileech/Kileech1.s8",
+        "Interface/SpellButtons/Lightning/ANIM_DoubleMelee/DoublMelee1.s8",
+        "Interface/SpellButtons/Earth/ANIM_Armor/Armor1.s8",
+    };
+    static const char *const ring_paths[7] = {
+        "Interface/CommanderIndicator/ANIM_Leader/Ring_Leadr0.s8",
+        "Interface/CommanderIndicator/ANIM_Swordsman/Ring_Swordmn0.s8",
+        "Interface/CommanderIndicator/ANIM_Archer/Ring_Archr0.s8",
+        "Interface/CommanderIndicator/ANIM_Wizard/Ring_Mage0.s8",
+        "Interface/CommanderIndicator/ANIM_Berserker/Ring_Bezerkr0.s8",
+        "Interface/CommanderIndicator/ANIM_Brick/Ring_Brick0.s8",
+        "Interface/CommanderIndicator/ANIM_Ninja/Ring_Ninja0.s8",
+    };
+    static const char *const class_dirs[7] = { "Leader", "Swordsman", "Archer", "Wizard", "Berserker", "Brick", "Ninja" };
+    static const char *const class_files[7] = {"LeadrName", "SwordmnName", "ArcherName", "MageName", "BezerkrName", "BrickName", "NinjaName"};
     static const char *const hilite_names[4] = {
         "Interface/PlayInterface/BckGrnd/HiLiteColorFrames/YellowFrame.s8",
         "Interface/PlayInterface/BckGrnd/HiLiteColorFrames/BlueFrame.s8",
@@ -164,13 +226,28 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
 
     if (!vfs || !ui)
         return;
+    for (size_t i = 0; i < TOD_SPELL_COUNT; ++i)
+        wv_load_s8_img(vfs, spell_paths[i], NULL, 0, &ui->spell_btns[i]);
+    for (size_t i = 0; i < 7; ++i) {
+        char path[128], pal[128];
+        snprintf(pal, sizeof pal, "Interface/CommanderIndicator/ANIM_%s/PAL_SourceDisk.s8", class_dirs[i]);
+        wv_load_s8_img(vfs, ring_paths[i], pal, 0, &ui->cmd_rings[i]);
+        snprintf(path, sizeof path, "Interface/SamuraiNames/%s/%s.s8", class_dirs[i], class_files[i]);
+        snprintf(pal, sizeof pal, "Interface/SamuraiNames/%s/PAL_SamNames.s8", class_dirs[i]);
+        wv_load_s8_img(vfs, path, pal, 0, &ui->class_names[i]);
+    }
     wv_load_s8_img(vfs, "Interface/StartScreen/Background/Background.s8", "Interface/StartScreen/Background/PAL_Background.s8", 0, &ui->title_bg);
     wv_load_s8_img(vfs, "Interface/StartScreen/ANIM_ToDLogo/TOD0020.s8", "Interface/StartScreen/ANIM_ToDLogo/PAL_Logo.s8", 0, &ui->title_logo);
     wv_load_s8_img(vfs, "Interface/PlayInterface/BckGrnd/Background.s8",
                    "Interface/PlayInterface/BckGrnd/PAL_Interface.s8", 0, &ui->hud_bg);
+    wv_load_s8_img(vfs, "Interface/DarkInterface/PlayInterface/BckGrnd/Background.s8", NULL, 0, &ui->dark_hud_bg);
     for (uint16_t f = 0; f < 4; ++f) {
         wv_load_s8_img(vfs, "Interface/PlayInterface/ANIM_LIFE/Life00.s8", NULL, f, &ui->life_orb[f]);
         wv_load_s8_img(vfs, "Interface/PlayInterface/ANIM_MANA/Mana00.s8", NULL, f, &ui->mana_orb[f]);
+        wv_load_s8_img(vfs, "Interface/DarkInterface/PlayInterface/ANIM_LIFE/Life00.s8",
+                       "Interface/DarkInterface/PlayInterface/ANIM_LIFE/PAL_LIFE.s8", f, &ui->dark_life_orb[f]);
+        wv_load_s8_img(vfs, "Interface/DarkInterface/PlayInterface/ANIM_Mana/Mana00.s8",
+                       "Interface/DarkInterface/PlayInterface/ANIM_Mana/PAL_MANA.s8", f, &ui->dark_mana_orb[f]);
         wv_load_s8_img(vfs, hilite_names[f],
                        "Interface/PlayInterface/BckGrnd/HiLiteColorFrames/PAL_HiCOLRFRMS.s8", 0, &ui->hilite[f]);
         wv_load_s8_img(vfs, jar_names[f], NULL, 0, &ui->belt_jars[f]);
@@ -212,6 +289,11 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
                    "Interface/EnemyLifeBar/PAL_EnemyLife.s8", 0, &ui->enemy_bar_frame);
     wv_load_s8_img(vfs, "Interface/EnemyLifeBar/ANIM_LifeBar/LifeBar1.s8", NULL, 0, &ui->enemy_bar_fill);
     wv_load_s8_img(vfs, "Interface/Cursors/ANIM_GameCursor/GameCursor.s8", NULL, 0, &ui->cursor_game);
+    wv_load_s8_img(vfs, "Interface/Cursors/ANIM_Attack/000.s8", "Interface/Cursors/PAL_Cursors.s8", 0, &ui->cursor_attack);
+    wv_load_s8_img(vfs, "Interface/Cursors/ANIM_HammerCursor/HammrCursor.s8", "Interface/Cursors/PAL_Cursors.s8", 0, &ui->cursor_hammer);
+    wv_load_s8_img(vfs, "Interface/Cursors/ANIM_QuestnMark/QMcursor.s8", "Interface/Cursors/PAL_Cursors.s8", 0, &ui->cursor_quest);
+    wv_load_s8_img(vfs, "Interface/Cursors/ANIM_TaoSymbol/TaoSymbol.s8", "Interface/Cursors/PAL_Cursors.s8", 0, &ui->cursor_tao);
+    wv_load_s8_img(vfs, "Interface/Cursors/ANIM_WarLordCursor/WarlordCursor.s8", "Interface/Cursors/PAL_Cursors.s8", 0, &ui->cursor_warlord);
     wv_load_s8_img(vfs, "Interface/PlayInventory/background.s8",
                    "Interface/PlayInventory/PAL_inventory.s8", 0, &ui->inv_bg);
     wv_load_s8_img(vfs, "Interface/PlayInventory/HighlightFrame/HighlightFrame.s8",
@@ -224,6 +306,8 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
                    &ui->teleport_icon_citadel);
     wv_load_s8_img(vfs, "Interface/DialogBoxes/BigBox.s8",
                    "Interface/DialogBoxes/PAL_DIABOX.s8", 0, &ui->dialog_big);
+    wv_load_s8_img(vfs, "Interface/Shogun/Frame.s8",
+                   "Interface/Shogun/PAL_SHOGUN.s8", 0, &ui->shogun_frame);
     wv_load_s8_img(vfs, "Interface/DialogBoxes/MedBox.s8",
                    "Interface/DialogBoxes/PAL_DIABOX.s8", 0, &ui->dialog_med);
     wv_load_s8_img(vfs, "Interface/GeneralButtons/PrvNxtBttn/Frame.s8",
@@ -254,6 +338,20 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
                    "Items/Flippies/Weapons/Sword/Long/ANIM_Katana/PAL_Katana.s8", 0, &ui->loot_katana);
     wv_load_s8_img(vfs, "Items/Flippies/Armors/ArmorBody/ArmorBodyMed/ANIM_ArmorMed/ArmorMed0000.s8",
                    "Items/Flippies/Armors/ArmorBody/ArmorBodyMed/ANIM_ArmorMed/PAL_ArmorMed.s8", 0, &ui->loot_armor);
+    wv_load_s8_img(vfs, "Items/Flippies/Weapons/Bow/ANIM_Bow/bow0000.s8",
+                   "Items/Flippies/Weapons/Bow/ANIM_Bow/PAL_BOW.s8", 0, &ui->loot_bow);
+    wv_load_s8_img(vfs, "Items/Flippies/Armors/Helmets/HelmetsMed/ANIM_HelmMed/Helm0002.s8",
+                   "Items/Flippies/Armors/Helmets/HelmetsMed/ANIM_HelmMed/PAL_helmet.s8", 0, &ui->loot_helm);
+    wv_load_s8_img(vfs, "Items/Flippies/Treasure/Gem/ANIM_Quartz/quartz0000.s8",
+                   "Items/Flippies/Treasure/Gem/ANIM_Quartz/PAL_Quartz.s8", 0, &ui->loot_component);
+    wv_load_s8_img(vfs, "Items/Flippies/Treasure/Gem/ANIM_Pstone/Pstone0000.s8",
+                   "Items/Flippies/Treasure/Gem/ANIM_Pstone/PAL_Pstone.s8", 0, &ui->loot_waystone);
+    wv_load_s8_img(vfs, "Items/Flippies/Components/ANIM_qu08hell/Hellfire0000.s8",
+                   "Items/Flippies/Components/ANIM_qu08hell/PAL_Hellfire.s8", 0, &ui->loot_uber);
+    wv_load_s8_img(vfs, "Items/Flippies/Potions/Antidote/ANIM_Antidote/Anitdote0000.s8",
+                   "Items/Flippies/Potions/Antidote/ANIM_Antidote/PAL_Antidote.s8", 0, &ui->loot_antidote);
+    wv_load_s8_img(vfs, "Items/Flippies/Potions/Restorative/ANIM_RestorePot/Restorepot0000.s8",
+                   "Items/Flippies/Potions/Restorative/ANIM_RestorePot/PAL_Restorepot.s8", 0, &ui->loot_restorative);
     wv_load_s8_img(vfs, "Interface/Quests/NotifyButtons/ANIM_QuestStrategic/Quest0.s8",
                    "Interface/Quests/NotifyButtons/PAL_NOTFYBUTS.s8", 0, &ui->btn_quest_notify[0]);
     wv_load_s8_img(vfs, "Interface/Quests/NotifyButtons/ANIM_QuestStrategic/Quest0.s8",
@@ -273,8 +371,16 @@ static void wv_ui_load(tod_wv_ui_art *ui, const tod_vfs *vfs)
 static void wv_reset_level(tod_world_view *wv)
 {
     wv->bg_valid = false;
+    wv->bg_static_valid = false;
     memset(wv->particles, 0, sizeof wv->particles);
+    memset(wv->ftext, 0, sizeof wv->ftext);
+    wv->ftext_primed = false;
+    wv->ftext_last_tick = UINT64_MAX;
     wv->cutaway_count = 0;
+    wv->cutaway_tick_valid = false;
+    wv->smooth_cam_valid = false;
+    wv->view_cam_valid = false;
+    wv->orb_smooth_valid = false;
     wv->vfx_last_tick = UINT64_MAX;
     wv->interp_valid = false;
     for (size_t i = 0; i < wv->rex_count; ++i)
@@ -294,6 +400,8 @@ static void wv_reset_level(tod_world_view *wv)
 void tod_world_view_set_classic(tod_world_view *wv, bool classic)
 {
     if (!wv) return;
+    wv->smooth_cam_valid = false;
+    wv->orb_smooth_valid = false;
     if (classic && !wv->classic_mode) {
         memset(wv->particles, 0, sizeof wv->particles);
         wv->cutaway_count = 0;
@@ -367,6 +475,14 @@ void tod_world_view_shutdown(tod_world_view *wv)
     free(wv->light_grid);
     tod_canvas_free(&wv->bg_cache);
     free(wv->draw_queue);
+    free(wv->bg_dynamic_ns);
+    free(wv->sprite_bounds);
+    free(wv->topo_adj);
+    free(wv->topo_indeg);
+    free(wv->topo_order);
+    free(wv->topo_done);
+    free(wv->topo_out);
+    free(wv->credits_text);
     memset(wv, 0, sizeof *wv);
 }
 
@@ -533,6 +649,7 @@ static void wv_index_rex(tod_world_view *wv, const tod_world_lex *lex, size_t id
         if (entry && entry->kind == lex->resources[i].kind) {
             wv->lex_res_rex[i] = (uint16_t)idx;
             wv->lex_res_entry[i] = (uint16_t)(entry - rex->entries);
+            wv->bg_static_valid = false;
         }
     }
 }
@@ -615,7 +732,8 @@ static const tod_s8_image *wv_decode_frame(tod_world_view *wv, uint64_t key,
     tod_s8_image img = {0};
     if (tod_s8_decode_frame(s8, frame, pal, false, &img) != TOD_S8_OK)
         return NULL;
-    if (img.rgba_size > TOD_WV_FRAME_BUDGET_BYTES) {
+    size_t img_bytes = img.rgba_size + (size_t)img.height * 2u * sizeof(uint16_t);
+    if (img_bytes > TOD_WV_FRAME_BUDGET_BYTES) {
         tod_s8_image_free(&img);
         return NULL;
     }
@@ -628,9 +746,9 @@ static const tod_s8_image *wv_decode_frame(tod_world_view *wv, uint64_t key,
             else if (!oldest || slot->last_use < oldest->last_use)
                 oldest = slot;
         }
-        if (free_slot && img.rgba_size <= TOD_WV_FRAME_BUDGET_BYTES - wv->frame_bytes) {
-            *free_slot = (tod_wv_frame_slot){true, key, img, img.rgba_size, ++wv->use_seq};
-            wv->frame_bytes += img.rgba_size;
+        if (free_slot && img_bytes <= TOD_WV_FRAME_BUDGET_BYTES - wv->frame_bytes) {
+            *free_slot = (tod_wv_frame_slot){true, key, img, img_bytes, ++wv->use_seq};
+            wv->frame_bytes += img_bytes;
             wv_frame_hash_rebuild(wv);
             return &free_slot->img;
         }
@@ -945,15 +1063,15 @@ typedef struct {
 
 static const wv_option_button wv_option_buttons[] = {
     {TOD_WV_MOD_CLOSE,      -1, -1,                             16,  40, "[X]"},
-    {TOD_WV_MOD_OPT_DEC,     0, TOD_OPT_PROMPTS,                216,  44, "[<]"},
-    {TOD_WV_MOD_OPT_INC,     0, TOD_OPT_PROMPTS,                 16,  44, "[>]"},
+    {TOD_WV_MOD_OPT_DEC,     0, TOD_OPT_AUTOLOOT,                216,  44, "[<]"},
+    {TOD_WV_MOD_OPT_INC,     0, TOD_OPT_AUTOLOOT,                 16,  44, "[>]"},
     {TOD_WV_MOD_OPT_SAVE,    TOD_OPT_SLOT_BASE, TOD_OPT_RESUME - 1, 100, 76, "[Save]"},
     {TOD_WV_MOD_OPT_LOAD,    TOD_OPT_SLOT_BASE, TOD_OPT_RESUME - 1,  16, 76, "[Load]"},
     {TOD_WV_MOD_OPT_RESUME,  TOD_OPT_RESUME, TOD_OPT_RESUME,     136, 112, "[Resume]"},
     {TOD_WV_MOD_OPT_QUIT,    TOD_OPT_QUIT, TOD_OPT_QUIT,         16, 112, "[Quit]"}
 };
 
-enum { WV_OPTIONS_HEIGHT = 516, WV_OPTIONS_LINES = TOD_OPT_RESUME + 3 };
+enum { WV_OPTIONS_HEIGHT = 542, WV_OPTIONS_LINES = TOD_OPT_RESUME + 3 };
 
 static wv_rect wv_options_box(int32_t w, int32_t h)
 {
@@ -986,8 +1104,8 @@ static int32_t wv_option_row_y(wv_rect box, int row)
     if (row < TOD_OPT_SLOT_BASE)
         return box.y + 48 + row * 28;
     if (row < TOD_OPT_RESUME)
-        return box.y + 330 + (row - TOD_OPT_SLOT_BASE) * 26;
-    return box.y + 473;
+        return box.y + 356 + (row - TOD_OPT_SLOT_BASE) * 26;
+    return box.y + 500;
 }
 
 static wv_rect wv_option_button_rect(wv_rect box, const wv_option_button *button, int row)
@@ -1048,7 +1166,7 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
         int rows = 1, cols = 1;
         if (wv->show_quests) { cols = 2; rows = TOD_QUEST_COUNT / 2; }
         else if (wv->show_tactics) { rows = 8; }
-        else if (wv->show_service) { rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 6 : 5; }
+        else if (wv->show_service) { rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 7 : 7; }
         else if (wv->show_spells) { cols = 2; rows = TOD_SPELL_COUNT / 2; }
         else if (wv->show_inv) { cols = 2; rows = TOD_GAME_INV_MAX / 2; }
         else if (wv->show_stats) { rows = 11; }
@@ -1064,9 +1182,9 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
                          ? (canvas_h > 120 ? canvas_h - 120 : canvas_h)
                          : (hud.gameplay_h > 0 ? hud.gameplay_h : canvas_h);
         int32_t step = wv->font.glyph_h + 3, w = canvas_w < 580 ? canvas_w : 580;
-        if (wv->show_quests && gh >= 148 + rows + 2 && step > (gh - 148) / (rows + 2))
-            step = (gh - 148) / (rows + 2);
-        int32_t h = (2 * step + rows * step) + 8, left = (canvas_w - w) / 2;
+        if (wv->show_quests && gh >= 148 + rows + 3 && step > (gh - 148) / (rows + 3))
+            step = (gh - 148) / (rows + 3);
+        int32_t h = ((2 + (wv->show_quests ? 1 : 0) + (wv->show_inv ? 1 : 0)) * step + rows * step) + 8, left = (canvas_w - w) / 2;
         int32_t top = h < gh ? (gh - h) / 2 : 0;
         if (!wv_hit_rect(mx, my, left, top, w, h))
             return TOD_WV_MOD_NONE;
@@ -1084,7 +1202,7 @@ tod_wv_modal_hit tod_world_view_modal_hit(const tod_world_view *wv, const tod_ga
                         int32_t values[] = {hero->str, hero->dex, hero->vit, hero->charisma, hero->max_ki};
                         char line[160];
                         snprintf(line, sizeof line, "%s: %" PRId32 " [+]", names[row - 2], values[row - 2]);
-                        wv_fit_text(&wv->font, line, row < 5 ? w / 2 - 16 : w - 16);
+                        wv_fit_text(&wv->font, line, row < 7 ? w / 2 - 16 : w - 16);
                         char *button = strstr(line, "[+]");
                         if (button) {
                             *button = '\0';
@@ -1240,26 +1358,59 @@ static int wv_draw_order(const void *lhs, const void *rhs)
     return (a->tie > b->tie) - (a->tie < b->tie);
 }
 
-static void wv_topo_sort(const tod_world_lex *lex, wv_draw_item *queue, size_t count)
+typedef struct { int64_t min_x, max_x, min_y, max_y; } wv_sprite_bounds;
+
+static void wv_topo_sort(tod_world_view *wv, const tod_world_lex *lex, wv_draw_item *queue, size_t count)
 {
     if (!lex || !queue || count <= 1 || count > 1024)
         return;
     size_t words = (count + 63u) / 64u;
-    uint64_t *adj = calloc(count * words, sizeof *adj);
-    uint16_t *indeg = calloc(count, sizeof *indeg);
-    uint8_t *done = calloc(count, 1u);
-    wv_draw_item *out = malloc(count * sizeof *out);
-    if (!adj || !indeg || !done || !out) {
-        free(adj);
-        free(indeg);
-        free(done);
-        free(out);
-        return;
+    if (count > wv->topo_capacity) {
+        size_t capacity = count;
+        size_t capacity_words = (capacity + 63u) / 64u;
+        uint64_t *adj = malloc(capacity * capacity_words * sizeof *adj);
+        uint16_t *indeg = malloc(capacity * sizeof *indeg);
+        uint16_t *order = malloc(capacity * sizeof *order);
+        uint8_t *done = malloc(capacity);
+        wv_draw_item *out = malloc(capacity * sizeof *out);
+        if (!adj || !indeg || !order || !done || !out) {
+            free(adj); free(indeg); free(order); free(done); free(out);
+            return;
+        }
+        free(wv->topo_adj); free(wv->topo_indeg);
+        free(wv->topo_order);
+        free(wv->topo_done); free(wv->topo_out);
+        wv->topo_adj = adj; wv->topo_indeg = indeg;
+        wv->topo_order = order;
+        wv->topo_done = done; wv->topo_out = out;
+        wv->topo_capacity = capacity;
     }
+    uint64_t *adj = wv->topo_adj;
+    uint16_t *indeg = wv->topo_indeg;
+    uint8_t *done = wv->topo_done;
+    wv_draw_item *out = wv->topo_out;
+    memset(adj, 0, count * words * sizeof *adj);
+    memset(indeg, 0, count * sizeof *indeg);
+    memset(done, 0, count);
 
-    for (size_t a = 0; a < count; ++a) {
-        const wv_draw_item *qa = &queue[a];
-        for (size_t b = a + 1; b < count; ++b) {
+    uint16_t *order = wv->topo_order;
+    for (size_t i = 0; i < count; ++i) {
+        size_t j = i;
+        while (j > 0 && queue[order[j - 1]].bt > queue[i].bt) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = (uint16_t)i;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        size_t first = order[i];
+        for (size_t j = i + 1; j < count; ++j) {
+            size_t second = order[j];
+            if (queue[second].bt >= queue[first].bb)
+                break;
+            size_t a = first < second ? first : second;
+            size_t b = first < second ? second : first;
+            const wv_draw_item *qa = &queue[a];
             const wv_draw_item *qb = &queue[b];
             if (!(qa->bl < qb->br && qb->bl < qa->br && qa->bt < qb->bb && qb->bt < qa->bb))
                 continue;
@@ -1363,9 +1514,14 @@ static void wv_topo_sort(const tod_world_lex *lex, wv_draw_item *queue, size_t c
         for (size_t w = 0; w < words; ++w) {
             uint64_t bits = row[w];
             while (bits) {
-                unsigned bit = 0;
+                unsigned bit;
+#if defined(__GNUC__) || defined(__clang__)
+                bit = (unsigned)__builtin_ctzll(bits);
+#else
+                bit = 0;
                 uint64_t tmp = bits;
                 while ((tmp & 1ull) == 0ull) { tmp >>= 1; ++bit; }
+#endif
                 size_t v = (w << 6) + bit;
                 if (v < count && indeg[v] > 0)
                     indeg[v]--;
@@ -1374,10 +1530,6 @@ static void wv_topo_sort(const tod_world_lex *lex, wv_draw_item *queue, size_t c
         }
     }
     memcpy(queue, out, count * sizeof *out);
-    free(adj);
-    free(indeg);
-    free(done);
-    free(out);
 }
 
 static void wv_text_rgba(tod_canvas *c, const tod_font *f, int32_t x, int32_t y,
@@ -1489,6 +1641,22 @@ static void wv_pill(tod_canvas *c, const tod_font *f, int32_t x, int32_t y,
     wv_text_rgba(c, f, left + 5, y + 2, label, rgb[0], rgb[1], rgb[2]);
 }
 
+static bool wv_contains_case(const char *s, const char *needle)
+{
+    for (; *s; ++s) {
+        const char *a = s, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static const char *wv_stance_name(const tod_game *g)
+{
+    static const char *const names[] = {"AGG", "NEU", "DEF", "HLD"};
+    return (unsigned)g->ai.stance < TOD_STANCE_COUNT ? names[g->ai.stance] : "NEU";
+}
+
 static void wv_use_label(tod_canvas *c, const tod_font *f, int32_t x, int32_t y,
                          const char *name, const uint8_t rgb[3])
 {
@@ -1576,11 +1744,31 @@ static void wv_meter(tod_canvas *c, int32_t x, int32_t y, int32_t w, int32_t h,
                              h, r, g, b, 255);
 }
 
+static bool wv_inv_delta(const tod_game *g, int owner, int idx, char *line, size_t size, uint8_t rgb[3])
+{
+    if (idx < 0 || idx >= TOD_GAME_INV_MAX) return false;
+    const tod_game_item *item = &g->inv[idx], *equipped = NULL;
+    bool weapon = item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW;
+    if (!item->occupied || (!weapon && item->kind != TOD_LOOT_ARMOR) ||
+        item->equip_slot >= TOD_EQUIP_SLOT_COUNT) return false;
+    for (size_t i = 0; i < TOD_GAME_INV_MAX; ++i)
+        if (g->inv[i].occupied && g->inv[i].equipped_by == owner &&
+            g->inv[i].equip_slot == item->equip_slot) { equipped = &g->inv[i]; break; }
+    int64_t delta = (int64_t)(weapon ? item->bonus_dmg : item->bonus_arm) -
+                    (equipped ? (weapon ? equipped->bonus_dmg : equipped->bonus_arm) : 0);
+    snprintf(line, size, "vs Equipped: %+" PRId64 " %s%s", delta,
+             weapon ? "Dmg" : "Arm", equipped ? "" : " (empty slot)");
+    rgb[0] = delta > 0 ? 110 : delta < 0 ? 240 : 198;
+    rgb[1] = delta > 0 ? 235 : delta < 0 ? 105 : 192;
+    rgb[2] = delta > 0 ? 120 : delta < 0 ? 95 : 174;
+    return true;
+}
+
 static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
 {
     static const char *const help[] = {
         "Mouse Move/Attack | WASD/Arrows Move", "1-4 Hero | Space Attack",
-        "H Health | J Ki | K Spells | E/RClick Cast", "G Pickup | U Stairs/Talk",
+        "H Health | J Ki | 5 Antidote | 6 Restorative", "G Pickup | U Stairs/Talk",
         "I Inventory | P Portals | F1 Help", "F5 Save | F9 Load | T Tactics | F Cycle Formation",
         "B Blacksmith | N Priest | Y Daimyo Roster",
         "[Alt/L] Loot Filter | [V] Vault | [C] Cube | Q Quest Log | X Codex | [R] Reset World",
@@ -1623,7 +1811,7 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
     case SERVICE:
         snprintf(title, sizeof title, "%s (Gold: %" PRId32 ")", wv->show_service == 1 ? "DAIMYO SHRINE ROSTER" : wv->show_service == 2 ? "BLACKSMITH FORGE" : "SHRINE PRIEST", g->gold);
         snprintf(hint, sizeof hint, "%s", wv->show_service == 1 ? "Click/Enter: Swap Reserve or Revive  [P] Portals  Esc: Close" : "Click/Enter: Select Service  Esc: Close");
-        rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 6 : 5;
+        rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 7 : 7;
         break;
     case SPELLS:
         snprintf(title, sizeof title, "SPELLBOOK - %.32s (Pts: %u, Ki: %" PRId32 "/%" PRId32 ")", hero->display_name, hero->spell_points, hero->ki, hero->max_ki);
@@ -1632,7 +1820,7 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
     case INV: {
         snprintf(title, sizeof title, "Inventory [I] -> H%d %.32s",
                  owner + 1, g->party[owner].display_name);
-        snprintf(hint, sizeof hint, "[1-4] Hero, Arrows+Enter/Click equip, [G] Stash");
+        snprintf(hint, sizeof hint, "RMB: Equip/Use | Shift+Click: Stash/Sell | Enter: Use");
         cols = 2;
         rows = TOD_GAME_INV_MAX / cols;
         break;
@@ -1673,12 +1861,15 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
         break;
     }
     int32_t step = wv->font.glyph_h + 3, w = c->w < 580 ? c->w : 580;
-    if (mode == QUESTS && c->h >= 148 + (int32_t)rows + 2 && step > (c->h - 148) / ((int32_t)rows + 2))
-        step = (c->h - 148) / ((int32_t)rows + 2);
-    int32_t h = 2 * step + (int32_t)rows * step + 8;
+    if (mode == QUESTS && c->h >= 148 + (int32_t)rows + 3 && step > (c->h - 148) / ((int32_t)rows + 3))
+        step = (c->h - 148) / ((int32_t)rows + 3);
+    int32_t h = (2 + (mode == QUESTS) + (mode == INV)) * step + (int32_t)rows * step + 8;
     int32_t x = (c->w - w) / 2, y = h < c->h ? (c->h - h) / 2 : 0;
     tod_canvas_fill_rect(c, x, y, w, h, 26, 30, 42, 255);
     tod_canvas_frame_rect(c, x, y, w, h, 171, 146, 87, 255);
+    if (mode == SERVICE && wv->show_service != 2 && wv->ui.shogun_frame.rgba)
+        tod_canvas_blit_s8_alpha(c, x + w - (int32_t)wv->ui.shogun_frame.width - 4,
+                                 y + 2, &wv->ui.shogun_frame, 100, 255, 255, 255);
     wv_fit_text(f, title, w - 16);
     wv_fit_text(f, hint, w - 16);
     wv_text(c, f, x + 8, y + 4, title);
@@ -1728,6 +1919,7 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
                     case 0: snprintf(line, sizeof line, "Repair All Gear (Cost: %" PRId32 "g)", tod_services_repair_cost(g)); break;
                     case 1: case 2: case 3: snprintf(line, sizeof line, "Forge %s (Cost: %" PRId32 "g)", row == 1 ? "Katana" : row == 2 ? "Bow" : "Armor", tod_services_forge_cost(g)); break;
                     case 4: snprintf(line, sizeof line, "Customize Gear + Component (Cost: 60g)"); break;
+                    case 5: snprintf(line, sizeof line, "Socket Gear + Component (Cost: 75g)"); break;
                     default: snprintf(line, sizeof line, "Sell First Unequipped Bag Item"); break;
                     }
                 } else {
@@ -1736,6 +1928,8 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
                     case 1: snprintf(line, sizeof line, "Buy Health Potion (30g | Owned: %" PRId32 ")", g->health_potions); break;
                     case 2: snprintf(line, sizeof line, "Buy Ki Potion (35g | Owned: %" PRId32 ")", g->ki_potions); break;
                     case 3: snprintf(line, sizeof line, "Shrine Offering - Clan Shield (100g)"); break;
+                    case 4: snprintf(line, sizeof line, "Buy Antidote (35g | Owned: %" PRId32 ")", g->antidote_potions); break;
+                    case 5: snprintf(line, sizeof line, "Buy Restorative (120g | Owned: %" PRId32 ")", g->restorative_potions); break;
                     default: snprintf(line, sizeof line, "Revive First Fallen Samurai"); break;
                     }
                 }
@@ -1827,14 +2021,20 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
             } else {
                 snprintf(line, sizeof line, "%s", help[row]);
             }
-            if (mode == STATS && row < 5) {
+            if (mode == STATS && row < 7) {
                 char detail[96];
                 switch (row) {
                 case 0: snprintf(detail, sizeof detail, "Ki: %" PRId32 "/%" PRId32, hero->ki, hero->max_ki); break;
                 case 1: snprintf(detail, sizeof detail, "Weapon: %" PRId32 "-%" PRId32, hero->weapon_min, hero->weapon_max); break;
                 case 2: snprintf(detail, sizeof detail, "Armor: %" PRId32, hero->armor_def); break;
                 case 3: snprintf(detail, sizeof detail, "Gold: %" PRId32, g->gold); break;
-                default: snprintf(detail, sizeof detail, "Kills: %" PRIu32, g->kills); break;
+                case 4: snprintf(detail, sizeof detail, "Kills: %" PRIu32, g->kills); break;
+                case 5: snprintf(detail, sizeof detail, "Res F:%d W:%d E:%d",
+                                  hero->status.resist[TOD_ELEM_FIRE], hero->status.resist[TOD_ELEM_WATER],
+                                  hero->status.resist[TOD_ELEM_EARTH]); break;
+                default: snprintf(detail, sizeof detail, "Res L:%d D:%d",
+                                  hero->status.resist[TOD_ELEM_LIGHTNING],
+                                  hero->status.resist[TOD_ELEM_DARK]); break;
                 }
                 wv_fit_text(f, line, col_w / 2 - 16);
                 wv_fit_text(f, detail, col_w - col_w / 2 - 16);
@@ -1847,6 +2047,19 @@ static void wv_modal(const tod_world_view *wv, tod_canvas *c, const tod_game *g)
                 (mode == TACTICS && (int)idx == wv->tactics_cursor))
                 tod_canvas_frame_rect(c, cx - 2, cy - 1, col_w - 12, step, 235, 193, 91, 200);
         }
+    }
+    if (mode == INV) {
+        char delta[96]; uint8_t rgb[3];
+        if (wv_inv_delta(g, owner, wv->inv_cursor, delta, sizeof delta, rgb))
+            wv_text_rgba(c, f, x + 8, y + (2 + (int32_t)rows) * step + 4, delta, rgb[0], rgb[1], rgb[2]);
+    }
+    if (mode == QUESTS) {
+        const tod_game_hero *active = &g->party[g->active_hero < TOD_GAME_PARTY ? g->active_hero : 0];
+        char summary[200], line[256];
+        tod_quests_personal_summary(g->has_vfs ? g->vfs : NULL, active->id, summary, sizeof summary);
+        snprintf(line, sizeof line, "Personal Quest (%s): %s", active->id, summary);
+        wv_fit_text(f, line, w - 16);
+        wv_text(c, f, x + 8, y + (2 + (int32_t)rows) * step + 4, line);
     }
 }
 
@@ -1871,6 +2084,14 @@ static void wv_blit_s8_clip(tod_canvas *c, int32_t dst_x, int32_t dst_y,
     tod_canvas_blit_s8(&sub, dst_x - x0, dst_y - y0, img, false, 255, 255, 255);
 }
 
+static size_t wv_hero_class_idx(const char *id)
+{
+    static const char *const names[7] = {"Leader", "Swordsman", "Archer", "Wizard", "Berserker", "Brick", "Ninja"};
+    for (size_t i = 0; id && i < 7; ++i)
+        if (strcmp(id, names[i]) == 0) return i;
+    return 0;
+}
+
 static size_t wv_hero_head_idx(const char *id)
 {
     static const char *const names[7] = {
@@ -1889,7 +2110,7 @@ static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
 {
     static const char *const labels[TOD_OPT_SLOT_BASE] = {
         "Display", "Fullscreen", "VSync", "Master Vol",
-        "Music Vol", "SFX Vol", "Mute", "EAX Reverb", "Prompts"
+        "Music Vol", "SFX Vol", "Mute", "EAX Reverb", "Prompts", "Auto Loot"
     };
     static const char *const displays[TOD_DISP_COUNT] = {
         [TOD_DISP_SHARP] = "Pixel", [TOD_DISP_LINEAR] = "Linear",
@@ -1907,7 +2128,8 @@ static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
         opt->fullscreen ? "On" : "Off", opt->vsync ? "On" : "Off",
         master, music, sfx, opt->muted ? "On" : "Off",
         reverb[opt->reverb_mode < 0 ? 0 : opt->reverb_mode > 5 ? 5 : opt->reverb_mode],
-        prompts[(unsigned)opt->prompts_mode <= TOD_PROMPTS_OFF ? opt->prompts_mode : TOD_PROMPTS_AUTO]
+        prompts[(unsigned)opt->prompts_mode <= TOD_PROMPTS_OFF ? opt->prompts_mode : TOD_PROMPTS_AUTO],
+        opt->auto_loot ? "On" : "Off"
     };
     wv_rect box = wv_options_box(c->w, c->h);
     int32_t row_h = wv_option_row_height(box);
@@ -1922,7 +2144,7 @@ static void wv_options_render(const tod_world_view *wv, tod_canvas *c)
     int32_t text_dy = (row_h - f->glyph_h) / 2;
     int32_t slots_y = box.h < WV_OPTIONS_HEIGHT
                     ? wv_option_row_y(box, TOD_OPT_SLOT_BASE) - wv_option_step(box)
-                    : box.y + 303;
+                    : box.y + 329;
     tod_canvas_fill_rect(c, 0, 0, c->w, c->h, 0, 0, 0, 148);
     tod_canvas_fill_rect(c, box.x, box.y, box.w, box.h, 16, 14, 12, 255);
     tod_canvas_frame_rect(c, box.x, box.y, box.w, box.h, 156, 124, 70, 255);
@@ -2110,6 +2332,10 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
     if (wv->show_inv) {
         int32_t ibx = ox + 400, iby = oy;
         tod_canvas_blit_s8(c, ibx, iby, &wv->ui.inv_bg, false, 255, 255, 255);
+        char delta[96]; uint8_t delta_rgb[3];
+        if (wv_inv_delta(g, owner, wv->inv_cursor, delta, sizeof delta, delta_rgb))
+            wv_text_rgba(c, sf, ibx + 20, iby + 495, delta, delta_rgb[0], delta_rgb[1], delta_rgb[2]);
+        wv_text_rgba(c, sf, ibx + 20, iby + 510, "RMB: Equip/Use | Shift+Click: Stash/Sell", 198, 192, 174);
         size_t cls = wv_hero_head_idx(oh->id);
         tod_canvas_blit_s8(c, ibx + 26, iby + 25, &wv->ui.heads[cls][oh->alive ? 0 : 1],
                            false, 255, 255, 255);
@@ -2232,6 +2458,9 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
         int32_t sbx = ox, sby = oy;
         tod_canvas_blit_s8(c, sbx, sby, &wv->ui.stats_bg, false, 255, 255, 255);
         size_t cls = wv_hero_head_idx(oh->id);
+        const tod_s8_image *banner = &wv->ui.class_names[wv_hero_class_idx(oh->id)];
+        if (banner->rgba)
+            tod_canvas_blit_s8(c, sbx + 137, sby + 53, banner, false, 255, 255, 255);
         tod_canvas_blit_s8(c, sbx + 29, sby + 17, &wv->ui.heads[cls][oh->alive ? 0 : 1],
                            false, 255, 255, 255);
         tod_canvas_blit_s8(c, sbx + 23, sby + 85, &wv->ui.prv_nxt_frame, false, 255, 255, 255);
@@ -2251,7 +2480,7 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
         wv_fit_text(f, clan, 88);
         wv_text_rgba(c, f, sbx + 94, sby + 27, clan, 238, 224, 190);
         wv_text_rgba(c, f, sbx + 191, sby + 27, oh->display_name, 238, 224, 190);
-        wv_text_rgba(c, f, sbx + 137, sby + 53, oh->id[0] ? oh->id : "Samurai", 238, 224, 190);
+        if (!banner->rgba) wv_text_rgba(c, f, sbx + 137, sby + 53, oh->id[0] ? oh->id : "Samurai", 238, 224, 190);
         snprintf(buf, sizeof buf, "%" PRId32, oh->level);
         wv_text_rgba(c, f, sbx + 321, sby + 53, buf, 238, 224, 190);
         snprintf(buf, sizeof buf, "%" PRId32, oh->xp);
@@ -2279,6 +2508,12 @@ static void wv_orig_modal_render(const tod_world_view *wv, tod_canvas *c, const 
             wv_text_rgba(c, sf, sbx + 95, sby + 439,
                          wv->show_inv ? "Click [+]: Spend Pts" : "1-5 / [+]: Spend Pts",
                          238, 224, 190);
+        snprintf(buf, sizeof buf, "Res F:%d W:%d E:%d L:%d D:%d",
+                 oh->status.resist[TOD_ELEM_FIRE], oh->status.resist[TOD_ELEM_WATER],
+                 oh->status.resist[TOD_ELEM_EARTH], oh->status.resist[TOD_ELEM_LIGHTNING],
+                 oh->status.resist[TOD_ELEM_DARK]);
+        wv_fit_text(sf, buf, 360);
+        wv_text_rgba(c, sf, sbx + 20, sby + 468, buf, 238, 224, 190);
         {
             static const char *const tags[] = {"Wpn", "Head", "Body", "Arms", "Legs", "Amul"};
             wv_text_rgba(c, sf, sbx + 20, sby + 490, "Paperdoll Equipped:", 238, 224, 190);
@@ -2465,6 +2700,8 @@ static void wv_orig_map_render(const tod_world_view *wv, tod_canvas *c, const to
     int32_t hmx = wv_div10_floor(hx) - map_ox;
     int32_t hmy = wv_div10_floor(hy) - map_oy;
 
+    const uint8_t map_alpha[] = {255, 192, 115};
+    uint8_t opacity = map_alpha[wv->automap_opacity < 3 ? wv->automap_opacity : 0];
     if (has_map) {
         for (int32_t sy = my0 + 1; sy < my0 + mh - 1; ++sy) {
             for (int32_t sx = mx0 + 1; sx < mx0 + mw - 1; ++sx) {
@@ -2473,7 +2710,7 @@ static void wv_orig_map_render(const tod_world_view *wv, tod_canvas *c, const to
                 if (mx >= 0 && mx < (int32_t)wv->automap.width && my >= 0 && my < (int32_t)wv->automap.height) {
                     const uint8_t *s = wv->automap.rgba + ((size_t)my * (size_t)wv->automap.width + (size_t)mx) * 4u;
                     if (s[3] > 0) {
-                        tod_canvas_fill_rect(c, sx, sy, 1, 1, s[0], s[1], s[2], 225);
+                        tod_canvas_fill_rect(c, sx, sy, 1, 1, s[0], s[1], s[2], (uint8_t)((unsigned)s[3] * opacity / 255u));
                     }
                 }
             }
@@ -2486,7 +2723,7 @@ static void wv_orig_map_render(const tod_world_view *wv, tod_canvas *c, const to
             int32_t px = mcx + (wx - hx) / 28;
             int32_t py = mcy + (wy - hy) / 28;
             if (px >= min_x && px + 3 <= max_x && py >= min_y && py + 2 <= max_y) {
-                tod_canvas_fill_rect(c, px, py, 4, 3, 132, 112, 82, 165);
+                tod_canvas_fill_rect(c, px, py, 4, 3, 132, 112, 82, (uint8_t)(165u * opacity / 255u));
             }
         }
     } else if (g->level_loaded && g->has_walk) {
@@ -2496,7 +2733,7 @@ static void wv_orig_map_render(const tod_world_view *wv, tod_canvas *c, const to
                     int32_t px = mcx + (wx - hx) / 28;
                     int32_t py = mcy + (wy - hy) / 28;
                     if (px >= min_x && px + 1 <= max_x && py >= min_y && py + 1 <= max_y) {
-                        tod_canvas_fill_rect(c, px, py, 2, 2, 138, 114, 78, 170);
+                        tod_canvas_fill_rect(c, px, py, 2, 2, 138, 114, 78, (uint8_t)(170u * opacity / 255u));
                     }
                 }
             }
@@ -2640,6 +2877,47 @@ static void wv_orig_hud_tooltip(const tod_world_view *wv, tod_canvas *c, const t
     }
 }
 
+static bool wv_contains(const char *s, const char *needle);
+
+static bool wv_cursor_near(int64_t x, int64_t y, int64_t px, int64_t py)
+{
+    int64_t dx = x - px, dy = y - py;
+    return dx >= -36 && dx <= 36 && dy >= -36 && dy <= 36 && dx * dx + dy * dy <= 36 * 36;
+}
+
+static void wv_draw_cursor(const tod_world_view *wv, tod_canvas *c, const tod_game *g,
+                           int32_t cam_x, int32_t cam_y, int32_t gameplay_h)
+{
+    if (wv->mouse_x < 0 || wv->mouse_y < 0) return;
+    const tod_s8_image *img = &wv->ui.cursor_game;
+    int64_t x = (int64_t)cam_x + wv->mouse_x, y = (int64_t)cam_y + wv->mouse_y;
+    if (!wv_any_modal(wv) && !wv->show_map && wv->mouse_x < c->w && wv->mouse_y < gameplay_h) {
+        bool found = false;
+        for (size_t i = 0; i < g->actor_count; ++i) {
+            const tod_game_actor *a = &g->actors[i];
+            if (!a->active || !a->alive || !wv_cursor_near(x, y, a->x / 65536, a->y / 65536)) continue;
+            if (a->hostile) img = &wv->ui.cursor_attack;
+            else if (wv_contains(a->id, "Blacksmith") || wv_contains(a->display_name, "Blacksmith")) img = &wv->ui.cursor_hammer;
+            else if (wv_contains(a->id, "Daimyo") || wv_contains(a->display_name, "Daimyo") ||
+                     wv_contains(a->id, "Shogun") || wv_contains(a->display_name, "Shogun") ||
+                     wv_contains(a->id, "Warlord") || wv_contains(a->display_name, "Warlord")) img = &wv->ui.cursor_warlord;
+            else img = &wv->ui.cursor_quest;
+            found = true;
+            break;
+        }
+        if (!found && g->level_loaded) for (size_t i = 0; i < g->lex.portal_count; ++i) {
+            const tod_world_lex_portal *p = &g->lex.portals[i];
+            if (!p->alt_state && p->dest_level[0] && wv_cursor_near(x, y, p->x, p->y)) { img = &wv->ui.cursor_tao; found = true; break; }
+        }
+        if (!found && g->endgame_enabled) for (size_t i = 0; i < g->entrance_count; ++i) {
+            const tod_endgame_entrance *e = &g->entrances[i];
+            if (e->active && wv_cursor_near(x, y, e->x, e->y)) { img = &wv->ui.cursor_tao; break; }
+        }
+    }
+    if (!img->rgba) img = &wv->ui.cursor_game;
+    tod_canvas_blit_s8(c, wv->mouse_x, wv->mouse_y, img, false, 255, 255, 255);
+}
+
 static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game *g)
 {
     int32_t ox, oy;
@@ -2703,34 +2981,67 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
         tod_canvas_fill_rect(c, 0, oy + 480, ox, c->h - (oy + 480), 14, 12, 10, 255);
         tod_canvas_fill_rect(c, ox + 800, oy + 480, c->w - (ox + 800), c->h - (oy + 480), 14, 12, 10, 255);
     }
-    tod_canvas_blit_s8(c, ox, oy + 480, &wv->ui.hud_bg, false, 255, 255, 255);
+    bool dark = wv->ui.dark_hud_bg.rgba && (wv_contains_case(g->level_name, "Drk") ||
+                wv_contains_case(g->level_name, "Dark") || wv_contains_case(g->level_name, "Meifumado"));
+    tod_canvas_blit_s8(c, ox, oy + 480, dark ? &wv->ui.dark_hud_bg : &wv->ui.hud_bg, false, 255, 255, 255);
+
+    float hp_frac = hero && hero->max_hp > 0 && hero->hp > 0 ?
+        (float)(hero->hp < hero->max_hp ? hero->hp : hero->max_hp) / hero->max_hp : 0.0f;
+    float ki_frac = hero && hero->max_ki > 0 && hero->ki > 0 ?
+        (float)(hero->ki < hero->max_ki ? hero->ki : hero->max_ki) / hero->max_ki : 0.0f;
+    if (!wv->classic_mode && !wv->fx_disabled && hero) {
+        uint64_t now = tod_now_ns();
+        if (!wv->orb_smooth_valid || wv->orb_smooth_hero != g->active_hero) {
+            wv->smooth_hp_frac = hp_frac;
+            wv->smooth_ki_frac = ki_frac;
+        } else {
+            float dt = now >= wv->orb_smooth_ns ? (float)(now - wv->orb_smooth_ns) * 1e-9f : 0.0f;
+            if (dt > 0.1f) dt = 0.1f;
+            float factor = 1.0f - expf(-dt * 10.0f);
+            wv->smooth_hp_frac += (hp_frac - wv->smooth_hp_frac) * factor;
+            wv->smooth_ki_frac += (ki_frac - wv->smooth_ki_frac) * factor;
+            if (fabsf(hp_frac - wv->smooth_hp_frac) < 0.001f) wv->smooth_hp_frac = hp_frac;
+            if (fabsf(ki_frac - wv->smooth_ki_frac) < 0.001f) wv->smooth_ki_frac = ki_frac;
+        }
+        wv->orb_smooth_ns = now;
+        wv->orb_smooth_hero = g->active_hero;
+        wv->orb_smooth_valid = true;
+        hp_frac = wv->smooth_hp_frac;
+        ki_frac = wv->smooth_ki_frac;
+    } else wv->orb_smooth_valid = false;
 
     /* Left Life Orb + Rings + Tactic Circle */
+
     uint16_t orb_f = (uint16_t)((g->tick / 4u) % 4u);
-    if (hero && hero->max_hp > 0 && hero->hp > 0 && wv->ui.life_orb[orb_f].rgba) {
-        int32_t oh_full = wv->ui.life_orb[orb_f].height > 0 ? (int32_t)wv->ui.life_orb[orb_f].height : 88;
-        int32_t frac = (int32_t)((int64_t)oh_full * (hero->hp < hero->max_hp ? hero->hp : hero->max_hp) / hero->max_hp);
-        int32_t top_y = oy + 488 + (int32_t)wv->ui.life_orb[orb_f].offset_y + oh_full - frac;
-        wv_blit_s8_clip(c, ox + 19, oy + 488, &wv->ui.life_orb[orb_f],
-                        ox + 19 + (int32_t)wv->ui.life_orb[orb_f].offset_x, top_y,
-                        (int32_t)wv->ui.life_orb[orb_f].width + 2, frac + 1);
+    const tod_s8_image *life = dark && wv->ui.dark_life_orb[orb_f].rgba ? &wv->ui.dark_life_orb[orb_f] : &wv->ui.life_orb[orb_f];
+    const tod_s8_image *mana = dark && wv->ui.dark_mana_orb[orb_f].rgba ? &wv->ui.dark_mana_orb[orb_f] : &wv->ui.mana_orb[orb_f];
+    if (hero && hp_frac > 0.0f && life->rgba) {
+        int32_t oh_full = life->height > 0 ? (int32_t)life->height : 88;
+        int32_t frac = (int32_t)(oh_full * hp_frac);
+        int32_t top_y = oy + 488 + (int32_t)life->offset_y + oh_full - frac;
+        wv_blit_s8_clip(c, ox + 19, oy + 488, life,
+                        ox + 19 + (int32_t)life->offset_x, top_y,
+                        (int32_t)life->width + 2, frac + 1);
     }
     tod_canvas_blit_s8(c, ox + 17, oy + 492, &wv->ui.life_rings, false, 255, 255, 255);
     tod_canvas_blit_s8(c, ox + 57, oy + 539,
                        wv->ui.tactic_blank.rgba ? &wv->ui.tactic_blank : &wv->ui.play_btn,
                        false, 255, 255, 255);
+    wv_text_rgba(c, sf, ox + 56, oy + 575, wv_stance_name(g), 235, 208, 142);
 
     /* Right Ki Orb + Rings + Active Spell Circle */
-    if (hero && hero->max_ki > 0 && hero->ki > 0 && wv->ui.mana_orb[orb_f].rgba) {
-        int32_t oh_full = wv->ui.mana_orb[orb_f].height > 0 ? (int32_t)wv->ui.mana_orb[orb_f].height : 88;
-        int32_t frac = (int32_t)((int64_t)oh_full * (hero->ki < hero->max_ki ? hero->ki : hero->max_ki) / hero->max_ki);
-        int32_t top_y = oy + 488 + (int32_t)wv->ui.mana_orb[orb_f].offset_y + oh_full - frac;
-        wv_blit_s8_clip(c, ox + 688, oy + 488, &wv->ui.mana_orb[orb_f],
-                        ox + 688 + (int32_t)wv->ui.mana_orb[orb_f].offset_x, top_y,
-                        (int32_t)wv->ui.mana_orb[orb_f].width + 2, frac + 1);
+    if (hero && ki_frac > 0.0f && mana->rgba) {
+        int32_t oh_full = mana->height > 0 ? (int32_t)mana->height : 88;
+        int32_t frac = (int32_t)(oh_full * ki_frac);
+        int32_t top_y = oy + 488 + (int32_t)mana->offset_y + oh_full - frac;
+        wv_blit_s8_clip(c, ox + 688, oy + 488, mana,
+                        ox + 688 + (int32_t)mana->offset_x, top_y,
+                        (int32_t)mana->width + 2, frac + 1);
     }
     tod_canvas_blit_s8(c, ox + 686, oy + 492, &wv->ui.mana_rings, false, 255, 255, 255);
-    tod_canvas_blit_s8(c, ox + 676, oy + 536, &wv->ui.spell_btn, false, 255, 255, 255);
+    const tod_s8_image *spell = hero && hero->selected_spell < TOD_SPELL_COUNT &&
+        wv->ui.spell_btns[hero->selected_spell].rgba ? &wv->ui.spell_btns[hero->selected_spell] : &wv->ui.spell_btn;
+    tod_canvas_blit_s8(c, ox + 676, oy + 536, spell, false, 255, 255, 255);
 
     /* 4 Samurai Portraits + Top/Bottom mini HP/Ki bars + Color Selection Frame */
     for (int i = 0; i < TOD_GAME_PARTY; ++i) {
@@ -2792,6 +3103,11 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
 
     if (wv->show_map) {
         wv_orig_map_render(wv, c, g, ox, oy);
+        if (g->msg_head > 0 && g->tick >= wv->last_msg_tick && g->tick - wv->last_msg_tick < 150u) {
+            const char *msg = g->messages[(g->msg_head - 1) % TOD_GAME_MAX_MSGS];
+            if (strncmp(msg, "Automap Opacity:", 16) == 0)
+                wv_text_rgba(c, sf, 12, 8, msg, 228, 224, 198);
+        }
     }
 
     if (wv->show_options) {
@@ -2820,8 +3136,6 @@ static void wv_orig_hud_render(tod_world_view *wv, tod_canvas *c, const tod_game
     if (!wv->show_options)
         wv_orig_hud_tooltip(wv, c, g, ox, oy);
 
-    if (wv->mouse_x >= 0 && wv->mouse_y >= 0)
-        tod_canvas_blit_s8(c, wv->mouse_x, wv->mouse_y, &wv->ui.cursor_game, false, 255, 255, 255);
 }
 
 static bool wv_contains(const char *s, const char *needle)
@@ -2998,22 +3312,47 @@ static void wv_draw_halo(tod_canvas *c, int32_t cx, int32_t cy, int32_t radius,
     int32_t x1 = cx + radius >= c->w ? c->w - 1 : cx + radius;
     int32_t y1 = cy + radius >= c->h ? c->h - 1 : cy + radius;
     int32_t rr = radius * radius;
-    for (int32_t y = y0; y <= y1; ++y) for (int32_t x = x0; x <= x1; ++x) {
-        int32_t dx = x - cx, dy = y - cy, d2 = dx * dx + dy * dy;
-        if (d2 >= rr) continue;
-        /* (1 - d/R)^3, with integer square root by bounded binary search. */
-        int32_t lo = 0, hi = radius;
-        while (lo + 1 < hi) {
-            int32_t mid = (lo + hi) / 2;
-            if (mid * mid <= d2) lo = mid; else hi = mid;
-        }
-        unsigned t = (unsigned)((radius - lo) * 255 / radius);
+    uint8_t increments[97][4];
+    const uint8_t col[3] = {r, g, b};
+    for (int d = 0; d < radius; ++d) {
+        unsigned t = (unsigned)((radius - d) * 255 / radius);
         unsigned a = ((t * t / 255u) * t / 255u) * intensity / 255u;
-        uint8_t *px = c->rgba + (size_t)y * c->stride + (size_t)x * 4u;
-        const uint8_t col[3] = {r, g, b};
-        for (int k = 0; k < 3; ++k) {
-            unsigned v = px[k] + col[k] * a / 255u;
-            px[k] = (uint8_t)(v > 255u ? 255u : v);
+        for (int k = 0; k < 3; ++k) increments[d][k] = (uint8_t)(col[k] * a / 255u);
+        increments[d][3] = 0;
+    }
+    for (int32_t y = y0; y <= y1; ++y) {
+        int32_t dy = y - cy, remaining = rr - dy * dy;
+        if (remaining <= 0) continue;
+        int32_t span = (int32_t)sqrt((double)(remaining - 1));
+        int32_t left = cx - span > x0 ? cx - span : x0;
+        int32_t right = cx + span < x1 ? cx + span : x1;
+        int32_t x = left, distance = radius - 1;
+        for (; x <= right;) {
+            uint8_t add[16];
+            int count = right - x + 1 < 4 ? right - x + 1 : 4;
+            for (int j = 0; j < count; ++j) {
+                int32_t dx = x + j - cx, d2 = dx * dx + dy * dy;
+                while (distance * distance > d2) --distance;
+                while ((distance + 1) * (distance + 1) <= d2) ++distance;
+                memcpy(add + j * 4, increments[distance], 4);
+            }
+            uint8_t *px = c->rgba + (size_t)y * c->stride + (size_t)x * 4u;
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(__BIG_ENDIAN__)
+            if (count == 4) {
+                vst1q_u8(px, vqaddq_u8(vld1q_u8(px), vld1q_u8(add)));
+            } else
+#elif defined(__SSE2__)
+            if (count == 4) {
+                __m128i pixels = _mm_loadu_si128((const __m128i *)(const void *)px);
+                __m128i delta = _mm_loadu_si128((const __m128i *)(const void *)add);
+                _mm_storeu_si128((__m128i *)(void *)px, _mm_adds_epu8(pixels, delta));
+            } else
+#endif
+            for (int j = 0; j < count * 4; ++j) {
+                unsigned v = px[j] + add[j];
+                px[j] = (uint8_t)(v > 255u ? 255u : v);
+            }
+            x += count;
         }
     }
 }
@@ -3049,16 +3388,27 @@ static void wv_draw_fx(tod_world_view *wv, tod_canvas *c, const tod_game *g, int
         const tod_wv_particle *p = &wv->particles[i]; if (!p->life || !p->max_life) continue;
         int32_t x = (int32_t)p->x - cam_x, y = (int32_t)p->y - cam_y;
         int radius = p->size >= 4 ? 4 : p->size >= 3 ? 3 : 2;
-        for (int dy = -radius; dy <= radius; ++dy) for (int dx = -radius; dx <= radius; ++dx) {
+        int r2 = radius * radius;
+        unsigned life_a = (unsigned)p->life * 255u / p->max_life;
+        int64_t left = (int64_t)x - radius, right = (int64_t)x + radius;
+        int64_t top = (int64_t)y - radius, bottom = (int64_t)y + radius;
+        if (right < 0 || bottom < 0 || left >= c->w || top >= c->h) continue;
+        int dy0 = top < 0 ? -y : -radius, dy1 = bottom >= c->h ? c->h - 1 - y : radius;
+        int dx0 = left < 0 ? -x : -radius, dx1 = right >= c->w ? c->w - 1 - x : radius;
+        for (int dy = dy0; dy <= dy1; ++dy) for (int dx = dx0; dx <= dx1; ++dx) {
             int d2 = dx * dx + dy * dy;
-            if (d2 > radius * radius) continue;
-            unsigned a = (unsigned)p->life * 255u / p->max_life;
-            a = a * (unsigned)(radius * radius - d2 + 1) / (unsigned)(radius * radius + 1);
+            if (d2 > r2) continue;
+            unsigned a = life_a * (unsigned)(r2 - d2 + 1) / (unsigned)(r2 + 1);
             unsigned hot = p->size >= 3 && d2 == 0 ? 96u : 0u;
             uint8_t r = (uint8_t)((p->r + (255u - p->r) * hot / 255u) * a / 255u);
             uint8_t green = (uint8_t)((p->g + (255u - p->g) * hot / 255u) * a / 255u);
             uint8_t b = (uint8_t)((p->b + (255u - p->b) * hot / 255u) * a / 255u);
-            wv_add_pixel(c, x + dx, y + dy, r, green, b, 0);
+            uint8_t *px = c->rgba + (size_t)(y + dy) * c->stride + (size_t)(x + dx) * 4u;
+            const uint8_t col[3] = {r, green, b};
+            for (int k = 0; k < 3; ++k) {
+                unsigned v = px[k] + col[k];
+                px[k] = (uint8_t)(v > 255u ? 255u : v);
+            }
         }
     }
 }
@@ -3068,8 +3418,24 @@ static void wv_contact_shadow(tod_canvas *c, int32_t x, int32_t y)
     static const uint8_t widths[11] = {3,7,10,11,12,13,12,11,10,7,3};
     for (int i = 0; i < 11; ++i) {
         int w = widths[i];
-        tod_canvas_fill_rect(c,x-w,y+1+i-5,w*2+1,1,0,0,0,72);
-        if (w > 3) tod_canvas_fill_rect(c,x-w+3,y+1+i-5,(w-3)*2+1,1,0,0,0,96);
+        int64_t yy = (int64_t)y + i - 4, left = (int64_t)x - w, right = (int64_t)x + w;
+        if (yy < 0 || yy >= c->h || right < 0 || left >= c->w) continue;
+        if (left < 0) left = 0;
+        if (right >= c->w) right = c->w - 1;
+        uint8_t *px = c->rgba + (size_t)yy * c->stride + (size_t)left * 4u;
+        for (int64_t xx = left; xx <= right; ++xx, px += 4) {
+            int passes = w > 3 && xx >= (int64_t)x - w + 3 && xx <= (int64_t)x + w - 3 ? 2 : 1;
+            for (int pass = 0; pass < passes; ++pass) {
+                unsigned alpha = pass ? 96u : 72u, inv = 255u - alpha;
+                if (px[3] == 255u) {
+                    for (int k = 0; k < 3; ++k) px[k] = (uint8_t)(((px[k] * inv + 128u) * 257u) >> 16);
+                } else {
+                    unsigned weight = px[3] * inv, total = alpha * 255u + weight;
+                    for (int k = 0; k < 3; ++k) px[k] = (uint8_t)((px[k] * weight + total / 2u) / total);
+                    px[3] = (uint8_t)(((total + 128u) * 257u) >> 16);
+                }
+            }
+        }
     }
 }
 
@@ -3121,6 +3487,30 @@ static void wv_apply_lighting_rows(tod_canvas *world, const uint16_t *grid, int3
                     x += 8;
                 }
             }
+#elif defined(__SSE2__)
+            for (; end - x >= 4; x += 4) {
+                uint8_t *px = row + (size_t)x * 4u;
+                uint16_t factors[16];
+                for (int j = 0; j < 4; ++j) {
+                    for (int k = 0; k < 3; ++k) factors[j * 4 + k] = (uint16_t)((cur[k] + j * step[k]) >> 8);
+                    factors[j * 4 + 3] = 256;
+                }
+                __m128i pixels = _mm_loadu_si128((const __m128i *)(const void *)px);
+                __m128i zero = _mm_setzero_si128();
+                __m128i p0 = _mm_unpacklo_epi8(pixels, zero), p1 = _mm_unpackhi_epi8(pixels, zero);
+                __m128i f0 = _mm_loadu_si128((const __m128i *)(const void *)factors);
+                __m128i f1 = _mm_loadu_si128((const __m128i *)(const void *)(factors + 8));
+                __m128i lo0 = _mm_mullo_epi16(p0, f0), hi0 = _mm_mulhi_epu16(p0, f0);
+                __m128i lo1 = _mm_mullo_epi16(p1, f1), hi1 = _mm_mulhi_epu16(p1, f1);
+                __m128i a = _mm_packs_epi32(_mm_srli_epi32(_mm_unpacklo_epi16(lo0, hi0), 8),
+                                             _mm_srli_epi32(_mm_unpackhi_epi16(lo0, hi0), 8));
+                __m128i b = _mm_packs_epi32(_mm_srli_epi32(_mm_unpacklo_epi16(lo1, hi1), 8),
+                                             _mm_srli_epi32(_mm_unpackhi_epi16(lo1, hi1), 8));
+                _mm_storeu_si128((__m128i *)(void *)px, _mm_packus_epi16(a, b));
+                if (tone_lut) for (int j = 0; j < 4; ++j)
+                    for (int k = 0; k < 3; ++k) px[j * 4 + k] = tone_lut[k][px[j * 4 + k]];
+                for (int k = 0; k < 3; ++k) cur[k] += 4 * step[k];
+            }
 #endif
             for (; x < end; ++x) {
             uint8_t *px = row + (size_t)x * 4u;
@@ -3166,8 +3556,9 @@ static void *wv_light_worker_main(void *arg)
         const uint16_t *grid = pool->grid;
         int32_t grid_w = pool->grid_w;
         const uint8_t (*tone_lut)[256] = pool->tone_lut;
-        int32_t y0 = (int32_t)((int64_t)world->h * worker->index / 4);
-        int32_t y1 = (int32_t)((int64_t)world->h * (worker->index + 1) / 4);
+        int32_t y0 = (int32_t)((int64_t)world->h * worker->index / 4) & ~15;
+        int32_t y1 = worker->index == 3 ? world->h :
+                     (int32_t)((int64_t)world->h * (worker->index + 1) / 4) & ~15;
         pthread_mutex_unlock(&pool->mutex);
         wv_apply_lighting_rows(world, grid, grid_w, y0, y1, tone_lut);
         pthread_mutex_lock(&pool->mutex);
@@ -3232,7 +3623,7 @@ static void wv_light_dispatch(tod_world_view *wv, tod_canvas *world, const uint1
             pool->done = 0; ++pool->generation;
             pthread_cond_broadcast(&pool->job);
             pthread_mutex_unlock(&pool->mutex);
-            wv_apply_lighting_rows(world, grid, grid_w, 0, world->h / 4, tone_lut);
+            wv_apply_lighting_rows(world, grid, grid_w, 0, (world->h / 4) & ~15, tone_lut);
             pthread_mutex_lock(&pool->mutex);
             while (pool->done != 3) pthread_cond_wait(&pool->finished, &pool->mutex);
             pthread_mutex_unlock(&pool->mutex);
@@ -3397,14 +3788,91 @@ static void wv_dialogue(const tod_world_view *wv, tod_canvas *c, const tod_game 
         wv_text_rgba(c, f, x + 8, y + 20 + (int32_t)line * 12, lines[line], 240, 233, 215);
 }
 
+static void wv_float_spawn(tod_world_view *wv, int64_t x, int64_t y, uint8_t r, uint8_t g, uint8_t b, const char *label)
+{
+    size_t slot = 0;
+    for (size_t i = 0; i < 24; ++i) {
+        if (!wv->ftext[i].life) { slot = i; break; }
+        if (wv->ftext[i].life < wv->ftext[slot].life) slot = i;
+    }
+    tod_wv_float_text *t = &wv->ftext[slot];
+    t->x = (float)(x / 65536); t->y = (float)(y / 65536) - 36.0f;
+    t->vy = -0.5f; t->r = r; t->g = g; t->b = b; t->life = t->max_life = 90;
+    snprintf(t->text, sizeof t->text, "%s", label);
+}
+
+void tod_world_view_float_tick(tod_world_view *wv, const tod_game *g)
+{
+    if (!wv || !g) return;
+    if (wv->ftext_transitions != g->transitions) {
+        memset(wv->ftext, 0, sizeof wv->ftext);
+        wv->ftext_primed = false;
+        wv->ftext_transitions = g->transitions;
+    }
+    if (wv->ftext_primed && wv->ftext_last_tick == g->tick) return;
+    for (size_t i = 0; i < 24; ++i) {
+        tod_wv_float_text *t = &wv->ftext[i];
+        if (t->life) { t->y += t->vy; --t->life; }
+    }
+    bool emit = wv->ftext_primed && !wv->fx_disabled && !wv->classic_mode;
+    char label[32];
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
+        const tod_game_hero *h = &g->party[i];
+        int64_t delta = (int64_t)h->hp - wv->prev_hero_hp[i];
+        if (emit && delta != 0) {
+            snprintf(label, sizeof label, "%+" PRId64, delta);
+            wv_float_spawn(wv, h->x, h->y, delta < 0 ? 255 : 80, delta < 0 ? 70 : 235, delta < 0 ? 65 : 120, label);
+        }
+        if (emit && h->level > wv->prev_hero_lvl[i])
+            wv_float_spawn(wv, h->x, h->y, 255, 215, 70, "LEVEL UP!");
+        wv->prev_hero_hp[i] = h->hp; wv->prev_hero_lvl[i] = h->level;
+    }
+    for (size_t i = 0; i < TOD_GAME_MAX_ACTORS; ++i) {
+        const tod_game_actor *a = &g->actors[i];
+        bool alive = i < g->actor_count && a->active && a->alive;
+        int64_t damage = (int64_t)wv->prev_actor_hp[i] - (alive ? a->hp : 0);
+        if (emit && !g->endgame_enabled && wv->prev_actor_hp[i] > 0 && damage > 0) {
+            snprintf(label, sizeof label, "-%" PRId64, damage);
+            wv_float_spawn(wv, alive ? a->x : wv->prev_actor_x[i],
+                           alive ? a->y : wv->prev_actor_y[i], 255, 105, 45, label);
+        }
+        wv->prev_actor_hp[i] = alive && a->hostile ? a->hp : 0;
+    }
+    wv->ftext_primed = true; wv->ftext_last_tick = g->tick;
+}
+
 static int title_count(const tod_world_view *wv)
 {
-    return wv->title_view == 0 ? 6 : wv->title_view == 1 ? 3 : (int)wv->movie_count + 1;
+    return wv->title_view == 0 ? 7 : wv->title_view == 1 ? 3 : (int)wv->movie_count + 1;
+}
+
+void tod_world_view_open_credits(tod_world_view *wv)
+{
+    if (!wv) return;
+    if (!wv->credits_text) {
+        uint8_t *data = NULL; size_t len = 0;
+        if (wv->vfs && tod_vfs_read_all(wv->vfs, "Config/Interfaces/credits.txt", 1024u * 1024u, &data, &len) == TOD_VFS_OK) {
+            wv->credits_text = malloc(len + 1);
+            if (wv->credits_text) { memcpy(wv->credits_text, data, len); wv->credits_text[len] = '\0'; }
+            free(data);
+        }
+        if (!wv->credits_text) {
+            const char fallback[] = "Throne of Darkness\nCreated by Click Entertainment\nPublished by Activision";
+            wv->credits_text = malloc(sizeof fallback);
+            if (wv->credits_text) memcpy(wv->credits_text, fallback, sizeof fallback);
+        }
+        if (wv->credits_text) {
+            wv->credits_lines = 1;
+            for (const char *p = wv->credits_text; *p; ++p) if (*p == '\n') ++wv->credits_lines;
+        }
+    }
+    wv->title_view = 3;
+    wv->credits_scroll = 0.0f;
 }
 
 int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, int32_t mx, int32_t my)
 {
-    if (!wv || !wv->show_title || wv->show_options) return -1;
+    if (!wv || !wv->show_title || wv->show_options || wv->title_view == 3) return -1;
     int count = title_count(wv), cols = wv->title_view == 2 ? 2 : 1;
     int rows = (count + cols - 1) / cols, width = cw < 700 ? cw - 20 : 680;
     int x = (cw - width) / 2, y = ch / 2 - rows * 24 / 2;
@@ -3413,7 +3881,7 @@ int tod_world_view_title_hit(const tod_world_view *wv, int32_t cw, int32_t ch, i
     return index < count ? index : -1;
 }
 
-static void wv_title_render(const tod_world_view *wv, tod_canvas *c)
+static void wv_title_render(tod_world_view *wv, tod_canvas *c)
 {
     const tod_font *f = &wv->font;
     tod_canvas_clear(c, 13, 12, 17, 255);
@@ -3422,12 +3890,34 @@ static void wv_title_render(const tod_world_view *wv, tod_canvas *c)
         wv_blit_fit_rgba(c, 0, 15, c->w, c->h / 4, &wv->ui.title_logo);
     else
         wv_text(c, f, 20, 25, "THRONE OF DARKNESS - todport");
+    if (wv->title_view == 3) {
+        tod_canvas_fill_rect(c, 0, 0, c->w, c->h, 13, 12, 17, 255);
+        const char *p = wv->credits_text ? wv->credits_text : "Credits unavailable";
+        int line = 0, spacing = f->glyph_h + 6;
+        while (*p) {
+            const char *end = strchr(p, '\n');
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            char text[512];
+            if (len >= sizeof text) len = sizeof text - 1;
+            memcpy(text, p, len); text[len] = '\0';
+            if (len && text[len - 1] == '\r') text[len - 1] = '\0';
+            int y = c->h - (int)wv->credits_scroll + line * spacing;
+            if (y >= 0 && y + f->glyph_h < c->h) {
+                wv_fit_text(f, text, c->w - 20);
+                wv_text(c, f, (c->w - tod_font_measure_text(f, text, 1)) / 2, y, text);
+            }
+            ++line;
+            if (!end) break;
+            p = end + 1;
+        }
+        return;
+    }
     int count = title_count(wv), cols = wv->title_view == 2 ? 2 : 1;
     int rows = (count + cols - 1) / cols, width = c->w < 700 ? c->w - 20 : 680;
     int x = (c->w - width) / 2, y = c->h / 2 - rows * 24 / 2;
     tod_canvas_fill_rect(c, x, y, width, rows * 24, 18, 15, 17, 235);
     tod_canvas_frame_rect(c, x, y, width, rows * 24, 170, 140, 80, 255);
-    static const char *const main_rows[] = {"New Campaign", "Continue Autosave", "Procedural Endgame", "Cinematics", "Options", "Quit"};
+    static const char *const main_rows[] = {"New Campaign", "Continue Autosave", "Procedural Endgame", "Cinematics", "Options", "Credits", "Quit"};
     static const char *const diffs[] = {"Base", "Easy", "Medium", "Hard"};
     for (int i = 0; i < count; ++i) {
         char label[128];
@@ -3469,6 +3959,91 @@ static void wv_movie_render(const tod_world_view *wv, tod_canvas *c)
     wv_text(c, &wv->font, c->w - 10 - tod_font_measure_text(&wv->font, title, 1), c->h - 20, title);
 }
 
+static void wv_world_labels(tod_world_view *wv, tod_canvas *c, const tod_game *g, int32_t cam_x, int32_t cam_y)
+{
+    const tod_font *f = &wv->compact_font;
+    char hover[160] = "";
+    int64_t best = 34 * 34 + 1;
+    const uint8_t gold[3] = {235, 196, 120};
+    if (wv->mouse_x < 0 || wv->mouse_y < 0 || wv->mouse_x >= c->w || wv->mouse_y >= c->h)
+        best = -1;
+    for (size_t i = 0; i < TOD_GAME_MAX_LOOT; ++i) {
+        const tod_game_loot *l = &g->loot[i];
+        if (!l->active) continue;
+        int64_t x = (int64_t)l->x - cam_x, y = (int64_t)l->y - cam_y;
+        if (x < 0 || y < 0 || x >= c->w || y >= c->h) continue;
+        uint8_t rgb[3];
+        wv_rarity_rgb(l->rarity, rgb);
+        switch (l->kind) {
+        case TOD_LOOT_GOLD: memcpy(rgb, (uint8_t[]){239, 193, 82}, 3); break;
+        case TOD_LOOT_HP_POTION: memcpy(rgb, (uint8_t[]){239, 93, 93}, 3); break;
+        case TOD_LOOT_KI_POTION: memcpy(rgb, (uint8_t[]){94, 143, 235}, 3); break;
+        case TOD_LOOT_ANTIDOTE: memcpy(rgb, (uint8_t[]){110, 210, 105}, 3); break;
+        case TOD_LOOT_RESTORATIVE: memcpy(rgb, (uint8_t[]){235, 170, 70}, 3); break;
+        default: break;
+        }
+        char label[160];
+        if (l->kind == TOD_LOOT_WAYSTONE)
+            snprintf(label, sizeof label, "%s (D%" PRIu32 ")", l->name, l->waystone_depth);
+        else
+            snprintf(label, sizeof label, "%s", l->name);
+        if (wv->alt_held) {
+            int32_t y_label = (int32_t)y - f->glyph_h - 12;
+            if (y_label < 0) y_label = 0;
+            wv_pill(c, f, (int32_t)x, y_label, label, rgb);
+        }
+        int64_t dx = x - wv->mouse_x, dy = y - wv->mouse_y, d = dx * dx + dy * dy;
+        if (d < best) { best = d; snprintf(hover, sizeof hover, "%s", label); }
+    }
+    for (size_t i = 0; i < g->actor_count; ++i) {
+        const tod_game_actor *a = &g->actors[i];
+        if (!a->active || !a->alive || best < 0) continue;
+        int64_t dx = a->x / 65536 - cam_x - wv->mouse_x, dy = a->y / 65536 - cam_y - wv->mouse_y;
+        if (dx < -34 || dx > 34 || dy < -34 || dy > 34) continue;
+        int64_t d = dx * dx + dy * dy;
+        if (d < best) { best = d; snprintf(hover, sizeof hover, "%s  HP %" PRId32 "/%" PRId32, a->display_name, a->hp, a->max_hp); }
+    }
+    for (size_t i = 0; i < (g->level_loaded ? g->lex.portal_count : 0); ++i) {
+        const tod_world_lex_portal *p = &g->lex.portals[i];
+        if (p->alt_state || !p->dest_level[0] || best < 0) continue;
+        int64_t dx = (int64_t)p->x - cam_x - wv->mouse_x, dy = (int64_t)p->y - cam_y - wv->mouse_y;
+        if (dx < -34 || dx > 34 || dy < -34 || dy > 34) continue;
+        int64_t d = dx * dx + dy * dy;
+        if (d < best) { best = d; snprintf(hover, sizeof hover, "Enter: %s", p->dest_level); }
+    }
+    for (size_t i = 0; g->endgame_enabled && i < g->entrance_count; ++i) {
+        const tod_endgame_entrance *e = &g->entrances[i];
+        if (!e->active || best < 0) continue;
+        int64_t dx = (int64_t)e->x - cam_x - wv->mouse_x, dy = (int64_t)e->y - cam_y - wv->mouse_y;
+        if (dx < -34 || dx > 34 || dy < -34 || dy > 34) continue;
+        int64_t d = dx * dx + dy * dy;
+        if (d < best) { best = d; snprintf(hover, sizeof hover, "Enter: %s", e->dest_level[0] ? e->dest_level : e->label); }
+    }
+    if (hover[0]) {
+        int32_t y = wv->mouse_y - f->glyph_h - 10;
+        if (y < 0) y = 0;
+        wv_pill(c, f, wv->mouse_x, y, hover, gold);
+    }
+}
+
+static void wv_defeat(tod_canvas *c, const tod_font *f, const tod_game *g)
+{
+    bool dead = true;
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) if (g->party[i].alive) dead = false;
+    if (!g->hardcore_dead && !dead) return;
+    char title[] = "CLAN DEFEATED";
+    char detail[96];
+    snprintf(detail, sizeof detail, "%s", g->hardcore_dead ?
+             "Hardcore Clan Fallen - Press Esc for Options / Main Menu" :
+             "Reviving at Mori Shrine - Press O / Esc for Load / Options");
+    int32_t width = c->w < 520 ? c->w : 520, x = (c->w - width) / 2, y = c->h / 2 - 30;
+    tod_canvas_fill_rect(c, x, y, width, 60, 48, 8, 14, 240);
+    tod_canvas_frame_rect(c, x, y, width, 60, 193, 148, 65, 255);
+    wv_fit_text(f, detail, width - 12);
+    wv_text_rgba(c, f, (c->w - tod_font_measure_text(f, title, 1)) / 2, y + 10, title, 239, 196, 110);
+    wv_text_rgba(c, f, (c->w - tod_font_measure_text(f, detail, 1)) / 2, y + 34, detail, 230, 211, 176);
+}
+
 void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_game *g)
 {
     if (!wv || !canvas)
@@ -3492,62 +4067,111 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         cam_x = wv_lerp_i32(wv->prev_cam_x, cam_x, wv->interp_alpha);
         cam_y = wv_lerp_i32(wv->prev_cam_y, cam_y, wv->interp_alpha);
     }
+    uint64_t now = tod_now_ns();
+    if (!wv->transition_fade_primed || g->transitions != wv->transition_fade_last) {
+        wv->transition_fade_ns = wv->transition_fade_primed && !wv->classic_mode && !wv->fx_disabled ? now : 0;
+        wv->transition_fade_last = g->transitions;
+        wv->transition_fade_primed = true;
+    }
+    if (!wv->classic_mode && !wv->fx_disabled) {
+        float target_x = (float)cam_x, target_y = (float)cam_y;
+        float dx = target_x - wv->smooth_cam_x, dy = target_y - wv->smooth_cam_y;
+        if (!wv->smooth_cam_valid || wv->smooth_cam_transitions != g->transitions ||
+            wv->smooth_cam_w != canvas->w || wv->smooth_cam_h != canvas->h ||
+            (fabsf(dx) < 0.05f && fabsf(dy) < 0.05f) || dx * dx + dy * dy > 160.0f * 160.0f) {
+            wv->smooth_cam_x = target_x;
+            wv->smooth_cam_y = target_y;
+        } else {
+            float dt = now >= wv->smooth_cam_ns ? (float)(now - wv->smooth_cam_ns) * 1e-9f : 0.0f;
+            if (dt > 0.1f) dt = 0.1f;
+            float factor = 1.0f - expf(-dt * 18.0f);
+            wv->smooth_cam_x += dx * factor;
+            wv->smooth_cam_y += dy * factor;
+        }
+        wv->smooth_cam_ns = now;
+        wv->smooth_cam_transitions = g->transitions;
+        wv->smooth_cam_w = canvas->w;
+        wv->smooth_cam_h = canvas->h;
+        wv->smooth_cam_valid = true;
+        cam_x = (int32_t)lroundf(wv->smooth_cam_x);
+        cam_y = (int32_t)lroundf(wv->smooth_cam_y);
+    } else {
+        wv->smooth_cam_valid = false;
+        wv->transition_fade_ns = 0;
+    }
+    wv->view_cam_x = cam_x;
+    wv->view_cam_y = cam_y;
+    wv->view_cam_valid = true;
     tod_canvas world = *canvas;
+
     world.h = gh;
     const tod_font *font = &wv->font;
     const tod_world_lex *lex = &g->lex;
     const tod_game_hero *hero = g->active_hero < TOD_GAME_PARTY ? &g->party[g->active_hero] : NULL;
 
-    uint8_t dynamic_ns_buf[2048] = {0};
-    uint8_t *dynamic_ns = lex->sprite_count <= sizeof dynamic_ns_buf ? dynamic_ns_buf :
-                          calloc(lex->sprite_count, 1);
-    bool cache_safe = dynamic_ns && g->level_loaded && gw > 0 && gh > 0 && gw <= 4096 && gh <= 4096 &&
+    if (lex->sprite_count > wv->bg_dynamic_capacity) {
+        uint8_t *p = realloc(wv->bg_dynamic_ns, lex->sprite_count);
+        if (p) { wv->bg_dynamic_ns = p; wv->bg_dynamic_capacity = lex->sprite_count; }
+    }
+    if (lex->sprite_count > wv->sprite_bounds_capacity &&
+        lex->sprite_count <= SIZE_MAX / sizeof(wv_sprite_bounds)) {
+        void *p = realloc(wv->sprite_bounds, lex->sprite_count * sizeof(wv_sprite_bounds));
+        if (p) { wv->sprite_bounds = p; wv->sprite_bounds_capacity = lex->sprite_count; }
+    }
+    uint8_t *dynamic_ns = wv->bg_dynamic_ns;
+    uint8_t empty_dynamic = 0;
+    if (!lex->sprite_count) dynamic_ns = &empty_dynamic;
+    if (lex->sprite_count > wv->bg_dynamic_capacity) dynamic_ns = NULL;
+    bool cache_safe = dynamic_ns && lex->sprite_count <= wv->sprite_bounds_capacity && g->level_loaded && gw > 0 && gh > 0 && gw <= 4096 && gh <= 4096 &&
                       cam_x >= INT32_MIN + 128 && cam_y >= INT32_MIN + 128;
-    tod_hasher bg_hasher;
-    uint64_t bg_sprite_hash = 0;
+    /* Hash fields individually: object padding is not necessarily initialized. */
+    uint64_t raw_hash = UINT64_C(0xcbf29ce484222325);
+#define BG_MIX(v) (raw_hash = (raw_hash ^ (uint64_t)(v)) * UINT64_C(0x100000001b3))
     if (cache_safe) {
-        tod_hasher_init(&bg_hasher);
-        tod_hasher_u64(&bg_hasher, (uint64_t)lex->sprite_count);
-        tod_hasher_u64(&bg_hasher, lex->grid_cell_count);
+        BG_MIX(lex->grid_cell_count); BG_MIX(lex->link_count);
+        BG_MIX(lex->res_count); BG_MIX(lex->sprite_count);
+        BG_MIX(wv->rex_count); BG_MIX(g->transitions);
+        for (size_t i = 0; i < sizeof g->emlt_opened / sizeof g->emlt_opened[0]; ++i)
+            BG_MIX(g->emlt_opened[i]);
         for (size_t i = 0; i < lex->grid_cell_count; ++i) {
-            const tod_world_lex_cell *cell = &lex->grid_cells[i];
-            tod_hasher_u64(&bg_hasher, (uint64_t)cell->u);
-            tod_hasher_u64(&bg_hasher, (uint64_t)cell->v);
-            tod_hasher_u64(&bg_hasher, cell->link_idx);
+            const tod_world_lex_cell *c = &lex->grid_cells[i];
+            BG_MIX(c->u); BG_MIX(c->v); BG_MIX(c->link_idx);
         }
-        tod_hasher_u64(&bg_hasher, lex->link_count);
         for (size_t i = 0; i < lex->link_count; ++i) {
-            tod_hasher_u64(&bg_hasher, lex->links[i].res_idx);
-            tod_hasher_u64(&bg_hasher, lex->links[i].pal_idx);
+            BG_MIX(lex->links[i].res_idx); BG_MIX(lex->links[i].pal_idx);
         }
-        tod_hasher_u64(&bg_hasher, lex->res_count);
-        tod_hasher_u64(&bg_hasher, wv->rex_count);
         for (size_t i = 0; i < lex->res_count; ++i) {
-            const tod_world_lex_res *res = &lex->resources[i];
-            tod_hasher_u64(&bg_hasher, res->kind);
-            tod_hasher_u64(&bg_hasher, res->frames);
-            tod_hasher_u64(&bg_hasher, res->w);
-            tod_hasher_u64(&bg_hasher, res->h);
-            tod_hasher_bytes(&bg_hasher, res->name, sizeof res->name);
-            tod_hasher_u64(&bg_hasher, wv->lex_res_rex[i]);
-            tod_hasher_u64(&bg_hasher, wv->lex_res_entry[i]);
+            const tod_world_lex_res *r = &lex->resources[i];
+            BG_MIX(r->kind); BG_MIX(r->w); BG_MIX(r->h); BG_MIX(r->frames);
+            for (size_t j = 0; j < sizeof r->name; ++j) BG_MIX((unsigned char)r->name[j]);
+            BG_MIX(wv->lex_res_rex[i]); BG_MIX(wv->lex_res_entry[i]);
+        }
+        for (size_t i = 0; i < lex->sprite_count; ++i) {
+            const tod_world_lex_sprite *s = &lex->sprites[i];
+            BG_MIX(s->x); BG_MIX(s->y); BG_MIX(s->flags); BG_MIX(s->res_idx);
+            BG_MIX(s->pal_idx); BG_MIX(s->speed_bits); BG_MIX(s->pal_or_mode);
+            BG_MIX(s->extra); BG_MIX(s->alt_state); BG_MIX(s->is_anim);
+            BG_MIX(s->loop_anim); BG_MIX(s->in_sortable); BG_MIX(s->sort_y);
+            BG_MIX(s->sort_group); BG_MIX(s->emlt_id); BG_MIX(s->emlt_state);
         }
     }
-    bool has_dynamic = false;
-    for (size_t i = 0; cache_safe && i < lex->sprite_count; ++i) {
+#undef BG_MIX
+    bool static_hit = cache_safe && wv->bg_static_valid &&
+        raw_hash == wv->bg_static_raw_hash;
+    if (cache_safe && !static_hit) memset(dynamic_ns, 0, lex->sprite_count);
+    uint64_t bg_sprite_hash = static_hit ? wv->bg_static_hash : raw_hash;
+    bool has_dynamic = static_hit && wv->bg_static_has_dynamic;
+    for (size_t i = 0; cache_safe && !static_hit && i < lex->sprite_count; ++i) {
         const tod_world_lex_sprite *sp = &lex->sprites[i];
-        if (!sp->in_sortable) {
-            tod_hasher_u8(&bg_hasher, sp->in_sortable);
-            tod_hasher_u8(&bg_hasher, sp->alt_state);
-            tod_hasher_u8(&bg_hasher, sp->emlt_state);
-            tod_hasher_u8(&bg_hasher, sp->is_anim);
-            tod_hasher_u8(&bg_hasher, sp->loop_anim);
-            tod_hasher_u32(&bg_hasher, sp->extra);
-            tod_hasher_u32(&bg_hasher, sp->res_idx);
-            tod_hasher_u32(&bg_hasher, sp->pal_idx);
-            tod_hasher_u32(&bg_hasher, (uint32_t)sp->x);
-            tod_hasher_u32(&bg_hasher, (uint32_t)sp->y);
+        wv_sprite_bounds *bounds = wv->sprite_bounds;
+        int64_t mx = 1024, my = 1024;
+        if (sp->res_idx < lex->res_count) {
+            const tod_world_lex_res *res = &lex->resources[sp->res_idx];
+            mx = res->w ? res->w : 1024;
+            my = res->h ? res->h : 1024;
         }
+        bounds[i] = (wv_sprite_bounds){(int64_t)sp->x - mx, (int64_t)sp->x + mx,
+                                       (int64_t)sp->y - my, (int64_t)sp->y + my};
         bool opened = sp->emlt_id >= 0 && sp->emlt_id < 512 &&
             (g->emlt_opened[(size_t)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63u)));
         if (!sp->in_sortable && !(sp->emlt_id >= 0 ? sp->emlt_state != (uint8_t)opened : sp->alt_state) &&
@@ -3556,8 +4180,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
             dynamic_ns[i] = 1; has_dynamic = true;
         }
     }
-    if (cache_safe) bg_sprite_hash = tod_hasher_digest(&bg_hasher);
-    for (size_t j = 0; cache_safe && has_dynamic && j < lex->sprite_count; ++j) {
+    for (size_t j = 0; cache_safe && !static_hit && has_dynamic && j < lex->sprite_count; ++j) {
         const tod_world_lex_sprite *sp = &lex->sprites[j];
         bool opened = sp->emlt_id >= 0 && sp->emlt_id < 512 &&
             (g->emlt_opened[(size_t)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63u)));
@@ -3575,6 +4198,11 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
             }
         }
     }
+    if (cache_safe && !static_hit) {
+        wv->bg_static_raw_hash = raw_hash;
+        wv->bg_static_hash = bg_sprite_hash; wv->bg_static_has_dynamic = has_dynamic;
+        wv->bg_static_valid = true;
+    }
     bool cache_hit = cache_safe && wv->bg_valid && wv->bg_cache.rgba &&
         wv->bg_cache.w >= gw && wv->bg_cache.h >= gh && wv->bg_transitions == g->transitions &&
         wv->bg_sprite_hash == bg_sprite_hash &&
@@ -3585,18 +4213,49 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
     if (!cache_hit && cache_safe) {
         int32_t cw = gw > 3840 ? 4096 : gw + 256;
         int32_t ch = gh > 3840 ? 4096 : gh + 256;
+        int32_t new_x = (int32_t)((int64_t)cam_x - (cw - gw < 128 ? cw - gw : 128));
+        int32_t new_y = (int32_t)((int64_t)cam_y - (ch - gh < 128 ? ch - gh : 128));
+        int64_t dx = (int64_t)new_x - wv->bg_cam_x, dy = (int64_t)new_y - wv->bg_cam_y;
+        bool scroll = wv->bg_valid && wv->bg_cache.rgba && wv->bg_cache.w == cw && wv->bg_cache.h == ch &&
+            wv->bg_transitions == g->transitions && wv->bg_sprite_hash == bg_sprite_hash &&
+            memcmp(wv->bg_emlt_opened, g->emlt_opened, sizeof wv->bg_emlt_opened) == 0 &&
+            llabs(dx) < cw && llabs(dy) < ch &&
+            (cw - llabs(dx)) * (ch - llabs(dy)) * 4 >= (int64_t)cw * ch;
         if (wv->bg_cache.w != cw || wv->bg_cache.h != ch) {
             tod_canvas_free(&wv->bg_cache);
             (void)tod_canvas_init(&wv->bg_cache, cw, ch);
         }
         wv->bg_valid = false;
         if (wv->bg_cache.rgba) {
-            wv->bg_cam_x = (int32_t)((int64_t)cam_x - (cw - gw < 128 ? cw - gw : 128));
-            wv->bg_cam_y = (int32_t)((int64_t)cam_y - (ch - gh < 128 ? ch - gh : 128));
+            wv->bg_cam_x = new_x;
+            wv->bg_cam_y = new_y;
             wv->bg_transitions = g->transitions;
             wv->bg_sprite_hash = bg_sprite_hash;
             memcpy(wv->bg_emlt_opened, g->emlt_opened, sizeof wv->bg_emlt_opened);
-            tod_canvas_clear(&wv->bg_cache, 0, 0, 0, 255);
+            struct { int32_t x, y, w, h; } dirty[2];
+            int dirty_count = 0;
+            if (scroll) {
+                int32_t ax = (int32_t)llabs(dx), ay = (int32_t)llabs(dy);
+                int32_t dest_x = dx < 0 ? ax : 0, src_x = dx > 0 ? ax : 0;
+                int32_t dest_y = dy < 0 ? ay : 0, src_y = dy > 0 ? ay : 0;
+                int32_t rows = ch - ay;
+                for (int32_t n = 0; n < rows; ++n) {
+                    int32_t row = dy < 0 ? rows - 1 - n : n;
+                    memmove(wv->bg_cache.rgba + (size_t)(dest_y + row) * wv->bg_cache.stride + (size_t)dest_x * 4u,
+                            wv->bg_cache.rgba + (size_t)(src_y + row) * wv->bg_cache.stride + (size_t)src_x * 4u,
+                            (size_t)(cw - ax) * 4u);
+                }
+                if (ay) { dirty[dirty_count].x = 0; dirty[dirty_count].y = dy > 0 ? ch - ay : 0; dirty[dirty_count].w = cw; dirty[dirty_count++].h = ay; }
+                if (ax) { dirty[dirty_count].x = dx > 0 ? cw - ax : 0; dirty[dirty_count].y = dest_y; dirty[dirty_count].w = ax; dirty[dirty_count++].h = rows; }
+            } else {
+                dirty[0].x = 0; dirty[0].y = 0; dirty[0].w = cw; dirty[0].h = ch; dirty_count = 1;
+            }
+            for (int d = 0; d < dirty_count; ++d) {
+            int32_t rx = dirty[d].x, ry = dirty[d].y, rw = dirty[d].w, rh = dirty[d].h;
+            for (int32_t y = ry; y < ry + rh; ++y) {
+                uint8_t *p = wv->bg_cache.rgba + (size_t)y * wv->bg_cache.stride + (size_t)rx * 4u;
+                for (int32_t x = 0; x < rw; ++x, p += 4) { p[0] = p[1] = p[2] = 0; p[3] = 255; }
+            }
             for (size_t i = 0; i < lex->grid_cell_count; ++i) {
                 const tod_world_lex_cell *cell = &lex->grid_cells[i];
                 if (cell->link_idx >= lex->link_count) continue;
@@ -3606,7 +4265,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 int64_t y = 64 * ((int64_t)cell->v - cell->u) - 64 - wv->bg_cam_y;
                 if (x < -384 || x >= cw + 384 || y < -256 || y >= ch + 256) continue;
                 const tod_s8_image *img = wv_get_level_frame(wv, lex, lnk->res_idx, lnk->pal_idx, 0);
-                if (img) tod_canvas_blit_s8(&wv->bg_cache, (int32_t)x, (int32_t)y, img, false, 255, 255, 255);
+                if (img) wv_blit_s8_clip(&wv->bg_cache, (int32_t)x, (int32_t)y, img, rx, ry, rw, rh);
             }
             for (size_t i = 0; i < lex->sprite_count; ++i) {
                 const tod_world_lex_sprite *sp = &lex->sprites[i];
@@ -3615,15 +4274,17 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 if (sp->in_sortable || dynamic_ns[i] || (sp->emlt_id >= 0 ? sp->emlt_state != (uint8_t)opened : sp->alt_state) || sp->res_idx >= lex->res_count) continue;
                 const tod_world_lex_res *res = &lex->resources[sp->res_idx];
                 int64_t x = (int64_t)sp->x - wv->bg_cam_x, y = (int64_t)sp->y - wv->bg_cam_y;
-                int64_t mx = res->w ? res->w : 1024, my = res->h ? res->h : 1024;
-                if (x < -mx || x >= cw + mx || y < -my || y >= ch + my) continue;
+                const wv_sprite_bounds *b = &((const wv_sprite_bounds *)wv->sprite_bounds)[i];
+                if (wv->bg_cam_x > b->max_x || (int64_t)wv->bg_cam_x + cw <= b->min_x ||
+                    wv->bg_cam_y > b->max_y || (int64_t)wv->bg_cam_y + ch <= b->min_y) continue;
                 uint16_t frame = 0;
                 if (sp->is_anim && res->frames > 1) {
                     if (sp->extra > 0 && sp->extra < res->frames) frame = (uint16_t)sp->extra;
                     else if (opened) frame = (uint16_t)(res->frames - 1u);
                 }
                 const tod_s8_image *img = wv_get_level_frame(wv, lex, sp->res_idx, sp->pal_idx, frame);
-                if (img) tod_canvas_blit_s8(&wv->bg_cache, (int32_t)x, (int32_t)y, img, false, 255, 255, 255);
+                if (img) wv_blit_s8_clip(&wv->bg_cache, (int32_t)x, (int32_t)y, img, rx, ry, rw, rh);
+            }
             }
             wv->bg_valid = true;
             cache_hit = true;
@@ -3632,7 +4293,9 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
     if (cache_hit) {
         size_t src_x = (size_t)((int64_t)cam_x - (int64_t)wv->bg_cam_x);
         size_t src_y = (size_t)((int64_t)cam_y - (int64_t)wv->bg_cam_y);
-        for (int32_t y = 0; y < gh; ++y)
+        if (src_x == 0 && (size_t)gw * 4u == world.stride && world.stride == wv->bg_cache.stride)
+            memcpy(world.rgba, wv->bg_cache.rgba + src_y * wv->bg_cache.stride, (size_t)gh * world.stride);
+        else for (int32_t y = 0; y < gh; ++y)
             memcpy(world.rgba + (size_t)y * world.stride,
                    wv->bg_cache.rgba + (src_y + (size_t)y) * wv->bg_cache.stride + src_x * 4u,
                    (size_t)gw * 4u);
@@ -3749,9 +4412,16 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
             continue;
         const tod_world_lex_res *res = &lex->resources[sp->res_idx];
         int64_t x = (int64_t)sp->x - cam_x, y = (int64_t)sp->y - cam_y;
-        int64_t mx = res->w ? (int64_t)res->w : 1024, my = res->h ? (int64_t)res->h : 1024;
-        if (x < -mx || x >= gw + mx || y < -my || y >= gh + my)
-            continue;
+        if (cache_safe) {
+            const wv_sprite_bounds *b = &((const wv_sprite_bounds *)wv->sprite_bounds)[i];
+            if (cam_x > b->max_x || (int64_t)cam_x + gw <= b->min_x ||
+                cam_y > b->max_y || (int64_t)cam_y + gh <= b->min_y)
+                continue;
+        } else {
+            int64_t mx = res->w ? (int64_t)res->w : 1024, my = res->h ? (int64_t)res->h : 1024;
+            if (x < -mx || x >= gw + mx || y < -my || y >= gh + my)
+                continue;
+        }
         uint16_t frame = 0;
         if (sp->is_anim && res->frames > 1) {
             if (sp->loop_anim)
@@ -3785,8 +4455,6 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
 
-    if (dynamic_ns != dynamic_ns_buf) free(dynamic_ns);
-
     int32_t hero_sx[TOD_GAME_PARTY] = {0}, hero_sy[TOD_GAME_PARTY] = {0};
     int32_t hero_wx[TOD_GAME_PARTY] = {0}, hero_wy[TOD_GAME_PARTY] = {0};
     bool hero_vis[TOD_GAME_PARTY] = {0};
@@ -3803,11 +4471,19 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
 
+    if (wv->cutaway_tick_valid && g->tick > wv->cutaway_last_tick) {
+        uint64_t elapsed = g->tick - wv->cutaway_last_tick;
+        for (size_t i = 0; i < wv->cutaway_count; ++i)
+            wv->cutaway_hold[i] = elapsed >= wv->cutaway_hold[i] ? 0 : (uint8_t)(wv->cutaway_hold[i] - elapsed);
+    }
+    wv->cutaway_last_tick = g->tick;
+    wv->cutaway_tick_valid = true;
     memset(wv->cutaway_seen, 0, sizeof wv->cutaway_seen);
+
     if (count > 1) {
         qsort(queue, count, sizeof *queue, wv_draw_order);
         if (g->level_loaded)
-            wv_topo_sort(lex, queue, count);
+            wv_topo_sort(wv, lex, queue, count);
     }
     for (size_t i = 0; i < count; ++i) {
         const wv_draw_item *item = &queue[i];
@@ -3856,11 +4532,12 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 size_t k = 0;
                 while (k < wv->cutaway_count && wv->cutaway_id[k] != item->idx) ++k;
                 if (occludes && k == wv->cutaway_count && k < TOD_WV_MAX_CUTAWAY) {
-                    wv->cutaway_id[k] = item->idx; wv->cutaway_alpha[k] = 255; ++wv->cutaway_count;
+                    wv->cutaway_id[k] = item->idx; wv->cutaway_alpha[k] = 255; wv->cutaway_hold[k] = 0; ++wv->cutaway_count;
                 }
                 if (k < wv->cutaway_count) {
                     if (occludes) {
                         wv->cutaway_seen[k] = 1;
+                        wv->cutaway_hold[k] = 4;
                         wv->cutaway_alpha[k] = (uint8_t)(wv->cutaway_alpha[k] > 160 ? wv->cutaway_alpha[k] - 28 : 132);
                     }
                     tod_canvas_blit_s8_alpha(&world, x, y, img, wv->cutaway_alpha[k], 255, 255, 255);
@@ -3876,7 +4553,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         } else if (item->kind == PORTAL) {
             const tod_world_lex_portal *p = &lex->portals[item->idx];
             int32_t dx = wv->mouse_x - x, dy = wv->mouse_y - y;
-            if ((wv->mouse_x >= 0 && dx * dx + dy * dy <= 36 * 36) || (g->endgame_enabled && wv_near(hero, p->x, p->y, 180))) {
+            if (!wv_any_modal(wv) && g->endgame_enabled && wv_near(hero, p->x, p->y, 180) && !(wv->mouse_x >= 0 && dx * dx + dy * dy <= 36 * 36)) {
                 char pbuf[64];
                 snprintf(pbuf, sizeof pbuf, "%s", p->dest_level);
                 wv_pill(&world, font, x, y - 10 - font->glyph_h, pbuf, (const uint8_t[]){228, 200, 128});
@@ -3893,7 +4570,25 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
                 else if (loot->kind == TOD_LOOT_KI_POTION)
                     memcpy(rgb, (const uint8_t[]){94, 143, 235}, sizeof rgb);
             }
-            const tod_s8_image *limg = loot->kind == TOD_LOOT_GOLD ? &wv->ui.loot_gold : loot->kind == TOD_LOOT_HP_POTION ? &wv->ui.loot_hp : loot->kind == TOD_LOOT_KI_POTION ? &wv->ui.loot_ki : loot->kind == TOD_LOOT_ARMOR ? &wv->ui.loot_armor : &wv->ui.loot_katana;
+            const tod_s8_image *limg;
+            switch (loot->kind) {
+            case TOD_LOOT_GOLD: limg = &wv->ui.loot_gold; break;
+            case TOD_LOOT_HP_POTION: limg = &wv->ui.loot_hp; break;
+            case TOD_LOOT_KI_POTION: limg = &wv->ui.loot_ki; break;
+            case TOD_LOOT_ANTIDOTE: limg = &wv->ui.loot_antidote; break;
+            case TOD_LOOT_RESTORATIVE: limg = &wv->ui.loot_restorative; break;
+            case TOD_LOOT_BOW:
+                limg = wv->ui.loot_bow.rgba ? &wv->ui.loot_bow : &wv->ui.loot_katana;
+                break;
+            case TOD_LOOT_ARMOR:
+                limg = loot->equip_slot == TOD_SLOT_HEAD && wv->ui.loot_helm.rgba ?
+                       &wv->ui.loot_helm : &wv->ui.loot_armor;
+                break;
+            case TOD_LOOT_COMPONENT: limg = &wv->ui.loot_component; break;
+            case TOD_LOOT_WAYSTONE: limg = &wv->ui.loot_waystone; break;
+            case TOD_LOOT_UBER_FRAGMENT: limg = &wv->ui.loot_uber; break;
+            default: limg = &wv->ui.loot_katana; break;
+            }
             if (limg && limg->rgba) {
                 tod_canvas_blit_rgba(&world, x - (int32_t)limg->width / 2, y - (int32_t)limg->height / 2, limg->rgba, limg->width, limg->height, (size_t)limg->width * 4u, false, 255, 255, 255);
                 if (loot->kind == TOD_LOOT_GOLD) {
@@ -3907,7 +4602,7 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
             } else {
                 wv_diamond(&world, x, y, 4, rgb[0], rgb[1], rgb[2], 230);
             }
-            if (g->loot_highlight || (wv->mouse_x >= 0 && (int64_t)(wv->mouse_x - x) * (wv->mouse_x - x) + (int64_t)(wv->mouse_y - y) * (wv->mouse_y - y) <= 28 * 28)) {
+            if (!wv_any_modal(wv) && g->loot_highlight && !wv->alt_held) {
                 char lbuf[64];
                 if (loot->kind == TOD_LOOT_WAYSTONE)
                     snprintf(lbuf, sizeof lbuf, "%s (D%" PRIu32 ")", loot->name, loot->waystone_depth);
@@ -3927,7 +4622,11 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
             const uint8_t *elite_rgb = boss ? (const uint8_t[]){242, 175, 68} :
                                               (const uint8_t[]){90, 175, 255};
             uint8_t crgb[3];
-            if (coop_seat) {
+            if (h && h == hero && wv->ui.cmd_rings[wv_hero_class_idx(h->id)].rgba) {
+                const tod_s8_image *ring = &wv->ui.cmd_rings[wv_hero_class_idx(h->id)];
+                tod_canvas_blit_s8(&world, x - (int32_t)ring->width / 2 - ring->offset_x,
+                                   y - (int32_t)ring->height / 2 - ring->offset_y, ring, false, 255, 255, 255);
+            } else if (coop_seat) {
                 wv_coop_rgb(item->idx, crgb);
                 wv_ground_ring(&world, x, y, 15, crgb, h == hero ? 245 : 185);
             }
@@ -3988,13 +4687,14 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         }
     }
     for (size_t k = 0; k < wv->cutaway_count;) {
-        if (!wv->cutaway_seen[k]) {
+        if (!wv->cutaway_seen[k] && !wv->cutaway_hold[k]) {
             unsigned a = wv->cutaway_alpha[k] + 28u;
             if (a >= 255u) {
                 --wv->cutaway_count;
                 wv->cutaway_id[k] = wv->cutaway_id[wv->cutaway_count];
                 wv->cutaway_alpha[k] = wv->cutaway_alpha[wv->cutaway_count];
                 wv->cutaway_seen[k] = wv->cutaway_seen[wv->cutaway_count];
+                wv->cutaway_hold[k] = wv->cutaway_hold[wv->cutaway_count];
                 continue;
             }
             wv->cutaway_alpha[k] = (uint8_t)a;
@@ -4076,6 +4776,16 @@ void tod_world_view_render(tod_world_view *wv, tod_canvas *canvas, const tod_gam
         wv_update_fx(wv, g, cam_x, cam_y, gw, gh);
         wv_draw_fx(wv, &world, g, cam_x, cam_y);
     }
+    if (!wv->fx_disabled && !wv->classic_mode) for (size_t i = 0; i < 24; ++i) {
+        tod_wv_float_text *t = &wv->ftext[i];
+        if (!t->life) continue;
+        int x = (int)t->x - cam_x - tod_font_measure_text(font, t->text, 1) / 2;
+        int y = (int)(t->y + t->vy * wv->interp_alpha) - cam_y;
+        if (x < gw && y < gh && y + font->glyph_h > 0) {
+            wv_text_rgba(&world, font, x + 1, y + 1, t->text, 0, 0, 0);
+            wv_text_rgba(&world, font, x, y, t->text, t->r, t->g, t->b);
+        }
+    }
     if (!wv->fx_disabled && !wv->classic_mode) for (size_t i = 0; i < TOD_GAME_MAX_PROJ; ++i) {
         const tod_game_proj *p = &g->projs[i];
         if (!p->active || p->element != TOD_ELEM_LIGHTNING) continue;
@@ -4092,9 +4802,21 @@ wv_add_pixel(&world, bx, by, 210, 235, 255, 0);
         }
     }
 
+    if (!wv_any_modal(wv) && !g->quests.dlg_active) {
+        tod_canvas label_world = world;
+        if (orig_ui && label_world.h > 120) label_world.h -= 120;
+        wv_world_labels(wv, &label_world, g, cam_x, cam_y);
+    }
+    if (wv->transition_fade_ns && now >= wv->transition_fade_ns) {
+        uint64_t elapsed_ms = (now - wv->transition_fade_ns) / 1000000u;
+        if (elapsed_ms < 150u)
+            tod_canvas_fill_rect(&world, 0, 0, gw, gh, 0, 0, 0, (uint8_t)(210u * (150u - elapsed_ms) / 150u));
+    }
     if (orig_ui) {
         wv_orig_hud_render(wv, canvas, g);
         wv_dialogue(wv, canvas, g, canvas->h > 120 ? canvas->h - 120 : canvas->h);
+        if (!wv_any_modal(wv) && !g->quests.dlg_active) wv_defeat(canvas, &wv->font, g);
+        wv_draw_cursor(wv, canvas, g, cam_x, cam_y, canvas->h - 120);
         return;
     }
 
@@ -4115,6 +4837,7 @@ wv_add_pixel(&world, bx, by, 210, 235, 255, 0);
     }
     wv_fit_text(font, line, gw - 16);
     wv_text(&world, font, 8, 4, line);
+    wv_text_rgba(&world, font, gw - 34, 26, wv_stance_name(g), 235, 208, 142);
     if (g->selected_actor >= 0 && (size_t)g->selected_actor < g->actor_count) {
         const tod_game_actor *a = &g->actors[g->selected_actor];
         if (a->active) {
@@ -4170,4 +4893,6 @@ wv_add_pixel(&world, bx, by, 210, 235, 255, 0);
     else
         wv_prompt_strip(wv, canvas, g, gh);
     wv_dialogue(wv, canvas, g, gh);
+    if (!wv_any_modal(wv) && !g->quests.dlg_active) wv_defeat(canvas, font, g);
+    wv_draw_cursor(wv, canvas, g, cam_x, cam_y, gh);
 }

@@ -8,6 +8,35 @@
 
 static const char button_click[] = "Interface/Sounds/ButtonClick.wav";
 
+enum { CHARACTER_PATH_SLOTS = 128, SPELL_PATH_SLOTS = 32, PATH_CACHE_PROBES = 8 };
+
+typedef struct character_path_entry {
+    char actor_id[sizeof ((tod_game_audio_ev *)0)->actor_id];
+    tod_game_audio_kind action;
+    uint8_t armor_tier, weapon_slot;
+    bool resolved;
+    const char *path;
+} character_path_entry;
+
+typedef struct spell_path_entry {
+    uint8_t spell_id;
+    bool resolved;
+    const char *path;
+} spell_path_entry;
+
+static const tod_vfs *cached_vfs;
+static character_path_entry character_paths[CHARACTER_PATH_SLOTS];
+static spell_path_entry spell_paths[SPELL_PATH_SLOTS];
+
+void tod_audio_forget_game_paths(const tod_vfs *vfs)
+{
+    if (vfs != cached_vfs)
+        return;
+    memset(character_paths, 0, sizeof character_paths);
+    memset(spell_paths, 0, sizeof spell_paths);
+    cached_vfs = NULL;
+}
+
 const char *tod_audio_reverb_mode_name(int mode)
 {
     static const char *const names[] = {"auto", "hall", "cavern", "outdoor", "sanctum", "off"};
@@ -89,8 +118,9 @@ void tod_audio_play_level_music(tod_audio_system *sys, const tod_world_ini *ini,
     (void)tod_audio_play_music_vfs(sys, cave ? "Music/CAVE1.mp3" : "Music/Castle.mp3");
 }
 
-static const char *find_character_wav(const tod_vfs *vfs, const char *dir, const char *anim,
-                                      const tod_game_audio_ev *ev)
+static const char *find_character_wav(tod_audio_system *sys, const char *dir, const char *anim,
+                                      const tod_game_audio_ev *ev, uint8_t gain, int8_t pan,
+                                      bool *any_candidate_existed, bool *prior_existing_failed)
 {
     char root[sizeof "Characters//" + TOD_CHAR_ANIM_DIR_MAX];
     snprintf(root, sizeof root, "Characters/%s/", dir);
@@ -105,33 +135,49 @@ static const char *find_character_wav(const tod_vfs *vfs, const char *dir, const
     snprintf(folders[6], sizeof folders[6], "%s/", anim);
 
     size_t root_len = strlen(root);
-    size_t best = sizeof folders / sizeof folders[0];
-    const char *path = NULL;
-    size_t count = tod_vfs_count(vfs);
-    for (size_t i = 0; i < count && best > 0; ++i) {
+    size_t count = tod_vfs_count(sys->vfs);
+    for (size_t rank = 0; rank < sizeof folders / sizeof folders[0]; ++rank) {
+      for (size_t i = 0; i < count; ++i) {
         tod_vfs_stat stat;
-        if (!tod_vfs_entry_at(vfs, i, &stat) || !path_starts(stat.path, root))
+        if (!tod_vfs_entry_at(sys->vfs, i, &stat) || !path_starts(stat.path, root))
             continue;
         const char *relative = stat.path + root_len;
         size_t len = strlen(relative);
         if (len <= 4 || !path_starts(relative + len - 4, ".wav"))
             continue;
-        for (size_t rank = 0; rank < best; ++rank) {
-            if (path_starts(relative, folders[rank])) {
-                best = rank;
-                path = stat.path;
-                break;
-            }
+        if (path_starts(relative, folders[rank])) {
+            tod_vfs_stat st;
+            if (!tod_vfs_stat_path(sys->vfs, stat.path, &st))
+                continue;
+            *any_candidate_existed = true;
+            if (tod_audio_play_vfs(sys, st.path, gain, pan) >= 0)
+                return st.path;
+            *prior_existing_failed = true;
         }
+      }
     }
-    return path;
+    return NULL;
 }
 
-static void play_character_sound(tod_audio_system *sys, const tod_game_audio_ev *ev,
-                                 const char *action, uint8_t gain, int8_t pan)
+static const char *find_character_candidate(tod_audio_system *sys, const char *path,
+                                            uint8_t gain, int8_t pan,
+                                            bool *any_candidate_existed, bool *prior_existing_failed)
 {
-    if (!ev->actor_id[0])
-        return;
+    tod_vfs_stat stat;
+    if (tod_vfs_stat_path(sys->vfs, path, &stat)) {
+        *any_candidate_existed = true;
+        if (tod_audio_play_vfs(sys, stat.path, gain, pan) >= 0)
+            return stat.path;
+        *prior_existing_failed = true;
+    }
+    return NULL;
+}
+
+static const char *resolve_character_sound(tod_audio_system *sys, const tod_game_audio_ev *ev,
+                                           const char *action, uint8_t gain, int8_t pan,
+                                           bool *any_candidate_existed, bool *prior_existing_failed)
+{
+    const char *wav;
     char path[256];
     snprintf(path, sizeof path, "Config/Characters/%s.xml.bin", ev->actor_id);
     tod_char_anim_spec spec;
@@ -142,24 +188,62 @@ static void play_character_sound(tod_audio_system *sys, const tod_game_audio_ev 
         dir = spec.directory;
     }
     if (slot && slot->sound[0]) {
-        if (play_sound(sys, slot->sound, gain, pan))
-            return;
+        if ((wav = find_character_candidate(sys, slot->sound, gain, pan, any_candidate_existed, prior_existing_failed)))
+            return wav;
         snprintf(path, sizeof path, "Characters/%s/%s", dir, slot->sound);
-        if (play_sound(sys, path, gain, pan))
-            return;
+        if ((wav = find_character_candidate(sys, path, gain, pan, any_candidate_existed, prior_existing_failed)))
+            return wav;
     }
     snprintf(path, sizeof path, "Characters/%s/Sounds/%s.wav", dir, action);
-    if (play_sound(sys, path, gain, pan))
-        return;
+    if ((wav = find_character_candidate(sys, path, gain, pan, any_candidate_existed, prior_existing_failed)))
+        return wav;
     snprintf(path, sizeof path, "Characters/%s/%s.wav", dir, action);
-    if (play_sound(sys, path, gain, pan))
-        return;
+    if ((wav = find_character_candidate(sys, path, gain, pan, any_candidate_existed, prior_existing_failed)))
+        return wav;
 
     char default_anim[TOD_CHAR_ANIM_DIR_MAX];
     snprintf(default_anim, sizeof default_anim, "ANIM_%s", action);
-    const char *wav = find_character_wav(sys->vfs, dir, slot ? slot->anim_dir : default_anim, ev);
-    if (wav)
-        (void)play_sound(sys, wav, gain, pan);
+    return find_character_wav(sys, dir, slot ? slot->anim_dir : default_anim, ev, gain, pan,
+                              any_candidate_existed, prior_existing_failed);
+}
+
+static void play_character_sound(tod_audio_system *sys, const tod_game_audio_ev *ev,
+                                 const char *action, uint8_t gain, int8_t pan)
+{
+    if (!ev->actor_id[0])
+        return;
+    uint32_t hash = UINT32_C(2166136261) ^ ((uint32_t)ev->kind << 16 |
+        (uint32_t)ev->armor_tier << 8 | ev->weapon_slot);
+    for (const char *id = ev->actor_id; *id; ++id)
+        hash = (hash ^ (unsigned char)*id) * UINT32_C(16777619);
+    size_t home = hash % CHARACTER_PATH_SLOTS;
+    character_path_entry *entry = &character_paths[home];
+    /* Bound probes so a full table still has constant lookup cost. */
+    for (size_t i = 0; i < PATH_CACHE_PROBES; ++i) {
+        character_path_entry *candidate = &character_paths[(home + i) % CHARACTER_PATH_SLOTS];
+        if (!candidate->resolved) {
+            entry = candidate;
+            break;
+        }
+        if (candidate->action == ev->kind && candidate->armor_tier == ev->armor_tier &&
+            candidate->weapon_slot == ev->weapon_slot && !strcmp(candidate->actor_id, ev->actor_id)) {
+            if (candidate->path)
+                (void)play_sound(sys, candidate->path, gain, pan);
+            return;
+        }
+    }
+
+    bool any_candidate_existed = false, prior_existing_failed = false;
+    const char *wav = resolve_character_sound(sys, ev, action, gain, pan,
+                                              &any_candidate_existed, &prior_existing_failed);
+    /* Cache only definitive misses or successes without earlier transient failures. */
+    if (prior_existing_failed || (!wav && any_candidate_existed))
+        return;
+    *entry = (character_path_entry){
+        .action = ev->kind, .armor_tier = ev->armor_tier, .weapon_slot = ev->weapon_slot,
+        .resolved = true, .path = wav
+    };
+    memcpy(entry->actor_id, ev->actor_id, sizeof entry->actor_id);
 }
 
 static bool event_spatial(const tod_game *g, const tod_game_audio_ev *ev,
@@ -200,6 +284,28 @@ static const char *find_spell_wav(const tod_vfs *vfs, const char *prefix)
     return NULL;
 }
 
+static const char *spell_sound_path(const tod_vfs *vfs, const tod_game *g, uint8_t spell_id)
+{
+    size_t home = spell_id % SPELL_PATH_SLOTS;
+    spell_path_entry *entry = &spell_paths[home];
+    for (size_t i = 0; i < PATH_CACHE_PROBES; ++i) {
+        spell_path_entry *candidate = &spell_paths[(home + i) % SPELL_PATH_SLOTS];
+        if (!candidate->resolved) {
+            entry = candidate;
+            break;
+        }
+        if (candidate->spell_id == spell_id)
+            return candidate->path;
+    }
+
+    const char *wav = spell_id < TOD_SPELL_COUNT ?
+        find_spell_wav(vfs, g->spells.defs[spell_id].sound_dir) : NULL;
+    if (!wav) wav = find_spell_wav(vfs, "Spells/Cast/");
+    if (!wav) wav = find_spell_wav(vfs, "Spells/SoundsGeneral/");
+    *entry = (spell_path_entry){.spell_id = spell_id, .resolved = true, .path = wav};
+    return wav;
+}
+
 void tod_audio_consume_game_events(tod_audio_system *sys, tod_game *g)
 {
     static const char *const sounds[] = {
@@ -217,6 +323,10 @@ void tod_audio_consume_game_events(tod_audio_system *sys, tod_game *g)
     if (!g)
         return;
     if (sys && sys->vfs) {
+        if (sys->vfs != cached_vfs) {
+            tod_audio_forget_game_paths(cached_vfs);
+            cached_vfs = sys->vfs;
+        }
         for (size_t i = 0; i < g->audio_event_count; ++i) {
             const tod_game_audio_ev *ev = &g->audio_events[i];
             unsigned kind = (unsigned)ev->kind;
@@ -227,10 +337,7 @@ void tod_audio_consume_game_events(tod_audio_system *sys, tod_game *g)
                 ev->kind == TOD_AUD_EV_DOOR || ev->kind == TOD_AUD_EV_PORTAL;
             if (positional && !event_spatial(g, ev, gain, &gain, &pan)) continue;
             if (ev->kind == TOD_AUD_EV_SPELL) {
-                const char *wav = ev->spell_id < TOD_SPELL_COUNT ?
-                    find_spell_wav(sys->vfs, g->spells.defs[ev->spell_id].sound_dir) : NULL;
-                if (!wav) wav = find_spell_wav(sys->vfs, "Spells/Cast/");
-                if (!wav) wav = find_spell_wav(sys->vfs, "Spells/SoundsGeneral/");
+                const char *wav = spell_sound_path(sys->vfs, g, ev->spell_id);
                 if (wav) (void)play_sound(sys, wav, gain, pan);
             } else if (kind < sizeof actions / sizeof actions[0] && actions[kind])
                 play_character_sound(sys, ev, actions[kind], gain, pan);

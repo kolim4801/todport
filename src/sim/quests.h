@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "vfs/vfs.h"
 
 enum { TOD_QUEST_COUNT = 12 };
 typedef enum { TOD_QSTAT_AVAILABLE = 0, TOD_QSTAT_ACTIVE = 1, TOD_QSTAT_DONE = 2 } tod_quest_status;
@@ -29,6 +30,7 @@ typedef struct {
 } tod_quest_state;
 struct tod_game;
 const tod_quest_def *tod_quest_get_def(size_t index);
+void tod_quests_personal_summary(const tod_vfs *vfs, const char *hero_id, char *out, size_t out_cap);
 void tod_quests_init(tod_quest_state *q);
 void tod_quests_show_dialogue(tod_quest_state *q, const char *speaker, const char *text, const char *voice, uint32_t ttl);
 void tod_quests_dismiss_dialogue(tod_quest_state *q);

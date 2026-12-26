@@ -13,6 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include <SDL.h>
 
 const char *tod_render_component(void)
@@ -465,6 +471,54 @@ static int draw_frame(tod_presenter *p, SDL_Texture *tex, int w, int h)
   return 0;
 }
 
+static int upload_rgba_texture(SDL_Texture *tex, const uint8_t *rgba,
+                               int w, int h, size_t stride)
+{
+  void *dst;
+  int pitch;
+
+  if (SDL_LockTexture(tex, NULL, &dst, &pitch) != 0)
+    return SDL_UpdateTexture(tex, NULL, rgba, (int)stride);
+
+  if (pitch <= 0) {
+    SDL_UnlockTexture(tex);
+    return -1;
+  }
+  if (pitch == (int)stride && (size_t)w * 4u == stride) {
+    memcpy(dst, rgba, (size_t)h * stride);
+  } else {
+    size_t width = (size_t)w * 4u;
+    if (width > (size_t)pitch)
+      width = (size_t)pitch;
+    for (int y = 0; y < h; ++y)
+      memcpy((uint8_t *)dst + (size_t)y * (size_t)pitch,
+             rgba + (size_t)y * stride, width);
+  }
+  SDL_UnlockTexture(tex);
+  return 0;
+}
+
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
+static void bloom_blur4(uint8_t *dst, const uint8_t *a, const uint8_t *m,
+                        const uint8_t *b)
+{
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  uint8x16_t av = vld1q_u8(a), mv = vld1q_u8(m), bv = vld1q_u8(b);
+  uint16x8_t lo = vaddq_u16(vaddq_u16(vmovl_u8(vget_low_u8(av)), vmovl_u8(vget_low_u8(bv))), vshlq_n_u16(vmovl_u8(vget_low_u8(mv)), 1));
+  uint16x8_t hi = vaddq_u16(vaddq_u16(vmovl_u8(vget_high_u8(av)), vmovl_u8(vget_high_u8(bv))), vshlq_n_u16(vmovl_u8(vget_high_u8(mv)), 1));
+  const uint8_t alpha[16] = {0,0,0,255,0,0,0,255,0,0,0,255,0,0,0,255};
+  vst1q_u8(dst, vorrq_u8(vcombine_u8(vshrn_n_u16(lo, 2), vshrn_n_u16(hi, 2)), vld1q_u8(alpha)));
+#else
+  __m128i av = _mm_loadu_si128((const __m128i *)a), mv = _mm_loadu_si128((const __m128i *)m), bv = _mm_loadu_si128((const __m128i *)b);
+  __m128i z = _mm_setzero_si128();
+  __m128i lo = _mm_add_epi16(_mm_add_epi16(_mm_unpacklo_epi8(av, z), _mm_unpacklo_epi8(bv, z)), _mm_slli_epi16(_mm_unpacklo_epi8(mv, z), 1));
+  __m128i hi = _mm_add_epi16(_mm_add_epi16(_mm_unpackhi_epi8(av, z), _mm_unpackhi_epi8(bv, z)), _mm_slli_epi16(_mm_unpackhi_epi8(mv, z), 1));
+  __m128i out = _mm_packus_epi16(_mm_srli_epi16(lo, 2), _mm_srli_epi16(hi, 2));
+  _mm_storeu_si128((__m128i *)dst, _mm_or_si128(out, _mm_set1_epi32((int)0xff000000u)));
+#endif
+}
+#endif
+
 static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
                               int w, int h, size_t stride)
 {
@@ -522,6 +576,15 @@ static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
   }
   for (int pass = 0; pass < 3; ++pass) {
     for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
+      if (x > 0 && bw - x > 4) {
+        size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
+        bloom_blur4(p->bloom_tmp + mid, p->bloom_buf + mid - 4,
+                    p->bloom_buf + mid, p->bloom_buf + mid + 4);
+        x += 3;
+        continue;
+      }
+#endif
       int lo = x > 0 ? x - 1 : x;
       int hi = x + 1 < bw ? x + 1 : x;
       size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
@@ -532,6 +595,18 @@ static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
       p->bloom_tmp[mid + 3] = 255;
     }
     for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(__SSE2__)
+      if (bw - x >= 4) {
+        int lo = y > 0 ? y - 1 : y, hi = y + 1 < bh ? y + 1 : y;
+        size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
+        size_t a = ((size_t)lo * (size_t)bw + (size_t)x) * 4u;
+        size_t b = ((size_t)hi * (size_t)bw + (size_t)x) * 4u;
+        bloom_blur4(p->bloom_buf + mid, p->bloom_tmp + a,
+                    p->bloom_tmp + mid, p->bloom_tmp + b);
+        x += 3;
+        continue;
+      }
+#endif
       int lo = y > 0 ? y - 1 : y;
       int hi = y + 1 < bh ? y + 1 : y;
       size_t mid = ((size_t)y * (size_t)bw + (size_t)x) * 4u;
@@ -542,7 +617,8 @@ static int draw_bloom_overlay(tod_presenter *p, const uint8_t *rgba,
       p->bloom_buf[mid + 3] = 255;
     }
   }
-  if (SDL_UpdateTexture(p->bloom_tex, NULL, p->bloom_buf, bw * 4) != 0 ||
+  if (upload_rgba_texture(p->bloom_tex, p->bloom_buf, bw, bh,
+                          (size_t)bw * 4u) != 0 ||
       SDL_RenderCopy(p->renderer, p->bloom_tex, NULL, NULL) != 0)
     return -1;
   return 0;
@@ -664,7 +740,7 @@ int tod_presenter_draw_rgba(tod_presenter *p, const uint8_t *rgba,
     p->tex_h = h;
   }
 
-  if (SDL_UpdateTexture(tex, NULL, rgba, (int)stride) != 0 ||
+  if (upload_rgba_texture(tex, rgba, w, h, stride) != 0 ||
       SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE) != 0 ||
       SDL_SetRenderDrawColor(r, 0, 0, 0, 255) != 0 ||
       SDL_RenderClear(r) != 0 ||

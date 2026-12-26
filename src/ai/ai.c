@@ -27,6 +27,25 @@ static bool contains(const char *s, const char *word) {
 static bool named(const char *id, const char *name, const char *word) {
     return contains(id, word) || contains(name, word);
 }
+static tod_element monster_spell_element(const tod_game_actor *a) {
+    const char *id=a->id, *n=a->display_name;
+    if (named(id,n,"Spider")) return contains(id,"Fire") ? TOD_ELEM_FIRE : TOD_ELEM_WATER;
+    if (named(id,n,"FemaleNinja") || named(id,n,"Kunoichi")) {
+        if (contains(id,"Earth")) return TOD_ELEM_EARTH;
+        if (contains(id,"Fire")) return TOD_ELEM_FIRE;
+        return TOD_ELEM_LIGHTNING;
+    }
+    if (named(id,n,"Wizard") || named(id,n,"Sorcerer")) return TOD_ELEM_FIRE;
+    if (named(id,n,"Monk")) return TOD_ELEM_LIGHTNING;
+    if (named(id,n,"Dragon")) {
+        if (contains(id,"Earth")) return TOD_ELEM_EARTH;
+        if (contains(id,"Water")) return TOD_ELEM_WATER;
+        if (contains(id,"Lightning")) return TOD_ELEM_LIGHTNING;
+        return TOD_ELEM_FIRE;
+    }
+    if (named(id,n,"DarkWarlord") || named(id,n,"Zanshin")) return TOD_ELEM_DARK;
+    return TOD_ELEM_PHYSICAL;
+}
 tod_ai_archetype tod_ai_classify_actor(const tod_game_actor *a) {
     if (!a) return TOD_AI_ARCH_MELEE;
     const char *id = a->id, *n = a->display_name;
@@ -178,11 +197,27 @@ companion_done:
     for (size_t i=0;i<actor_count;++i) {
         tod_game_actor *a=&g->actors[i]; if (!a->active || !a->alive || !a->hostile || !valid_pos(a->x,a->y) || a->status.freeze_ticks || a->status.terror_ticks) continue;
         tod_ai_archetype type=tod_ai_classify_actor(a);
+        tod_element elem=monster_spell_element(a);
+        bool retail_caster=g->level_loaded && elem!=TOD_ELEM_PHYSICAL;
         if (type==TOD_AI_ARCH_BOSS && a->max_hp>0) {
             char msg[96];
             if (a->boss_phase==0 && (int64_t)a->hp*100 <= (int64_t)a->max_hp*70) { a->boss_phase=1; snprintf(msg,sizeof msg,"%.48s enters Phase 2: Elemental Fury!",a->display_name[0]?a->display_name:a->id); tod_game_push_msg(g,msg); burst(g,a,4,TOD_ELEM_FIRE); if (a->speed_px<64) ++a->speed_px; }
             if (a->boss_phase==1 && (int64_t)a->hp*100 <= (int64_t)a->max_hp*35) { a->boss_phase=2; snprintf(msg,sizeof msg,"%.42s enters Final Phase: Dark Kanji Barrage!",a->display_name[0]?a->display_name:a->id); tod_game_push_msg(g,msg); burst(g,a,8,TOD_ELEM_LIGHTNING); a->spell_cd=60; }
-        } else if ((type==TOD_AI_ARCH_RANGED || type==TOD_AI_ARCH_CASTER) && !a->spell_cd) {
+        }
+        if (retail_caster && !a->attack_cd && !a->spell_cd) {
+            tod_game_hero *target=NULL; uint32_t best=361;
+            for (size_t j=0;j<TOD_GAME_PARTY;++j) { tod_game_hero *h=&g->party[j]; if (!h->alive || !valid_pos(h->x,h->y)) continue; uint32_t d=tod_game_dist_px(a->x,a->y,h->x,h->y); if (d>=90 && d<best && tod_game_segment_open(g,a->x,a->y,h->x,h->y)) {best=d;target=h;} }
+            if (target) {
+                int64_t dx=target->x-a->x, dy=target->y-a->y;
+                if (projectile(g,a,dx,dy,elem)) {
+                    if (a->boss_phase && (named(a->id,a->display_name,"ScorpionDragon") || named(a->id,a->display_name,"DarkWarlord"))) {
+                        (void)projectile(g,a,dx-dy/3,dy+dx/3,elem);
+                        (void)projectile(g,a,dx+dy/3,dy-dx/3,elem);
+                    }
+                    a->spell_cd=60;
+                }
+            }
+        } else if (!retail_caster && type!=TOD_AI_ARCH_BOSS && (type==TOD_AI_ARCH_RANGED || type==TOD_AI_ARCH_CASTER) && !a->spell_cd) {
             tod_game_hero *target=NULL; uint32_t best=301;
             for (size_t j=0;j<TOD_GAME_PARTY;++j) { tod_game_hero *h=&g->party[j]; if (!h->alive || !valid_pos(h->x,h->y)) continue; uint32_t d=tod_game_dist_px(a->x,a->y,h->x,h->y); if (d<best && tod_game_segment_open(g,a->x,a->y,h->x,h->y)) {best=d;target=h;} }
             if (target && projectile(g,a,target->x-a->x,target->y-a->y,type==TOD_AI_ARCH_CASTER?TOD_ELEM_FIRE:TOD_ELEM_PHYSICAL)) a->spell_cd=type==TOD_AI_ARCH_CASTER?60:45;

@@ -2,7 +2,7 @@
 # throne-of-darkness port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(todport VERSION 0.6.0 LANGUAGES C)
+project(todport VERSION 1.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -80,6 +80,12 @@ foreach(comp IN LISTS TOD_COMPONENTS)
   target_include_directories(tod_${comp} PUBLIC src)
 endforeach()
 
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT TOD_SANITIZE)
+  foreach(comp render fmt audio sim)
+    target_compile_options(tod_${comp} PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+  endforeach()
+endif()
+
 target_sources(tod_core PRIVATE src/core/sha256.c)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(tod_platform PRIVATE src/platform/platform_fs_linux.c)
@@ -124,7 +130,10 @@ if(UNIX AND NOT APPLE)
 endif()
 target_link_libraries(tod_sim PUBLIC tod_core tod_fmt tod_platform)
 target_link_libraries(tod_ai PUBLIC tod_core tod_sim)
-target_link_libraries(tod_input PUBLIC tod_core tod_platform m)
+target_link_libraries(tod_input PUBLIC tod_core tod_platform)
+if(NOT MSVC)
+  target_link_libraries(tod_input PUBLIC m)
+endif()
 target_link_libraries(tod_ui PUBLIC tod_core tod_input)
 # L0-3: render consumes the platform adapters (window handle, logging) and
 # SDL2 for presentation — the scene API itself stays SDL-free (render.h).

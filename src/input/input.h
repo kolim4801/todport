@@ -81,6 +81,9 @@ typedef struct {
 
 typedef struct tod_input {
   tod_input_context context;
+  bool focused;
+  int8_t pad_event;
+  char pad_event_name[64];
   int viewport_w, viewport_h; /* touch normalised -> pixel mapping */
 
   /* seat 0 (mouse+KB reference, D-003c) */
@@ -88,6 +91,7 @@ typedef struct tod_input {
   uint8_t key_pressed[TOD_KEY_COUNT];
   float mouse_x, mouse_y;
   uint32_t mouse_buttons; /* SDL mask: 1 left / 2 middle / 4 right */
+  int32_t wheel_y;
   uint32_t mouse_pressed;
   tod_cmd mkb;
   uint8_t mkb_hold[TOD_ACT_COUNT]; /* gameplay hold refs per action */
@@ -130,6 +134,7 @@ int tod_input_handle_event(tod_input *in, const tod_event *ev);
 
 /* Drains the platform event ring through tod_input_handle_event. */
 void tod_input_pump(tod_input *in);
+int32_t tod_input_take_wheel(tod_input *in);
 
 /* Command snapshot per seat (NULL when the seat is free). Seat 0 is always
  * the mouse+KB reference. */

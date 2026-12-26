@@ -70,7 +70,8 @@ typedef enum tod_loot_kind {
     TOD_LOOT_ARMOR,
     TOD_LOOT_COMPONENT = 6,
     TOD_LOOT_WAYSTONE = 7,
-    TOD_LOOT_UBER_FRAGMENT = 8
+    TOD_LOOT_UBER_FRAGMENT = 8,
+    TOD_LOOT_ANTIDOTE = 9, TOD_LOOT_RESTORATIVE = 10
 } tod_loot_kind;
 
 typedef enum { TOD_SLOT_WEAPON = 0, TOD_SLOT_HEAD, TOD_SLOT_BODY, TOD_SLOT_ARMS,
@@ -192,6 +193,8 @@ typedef struct tod_game_gate {
     char point_name[64];
 } tod_game_gate;
 
+enum { TOD_AUTOLOOT_LEGACY = 0, TOD_AUTOLOOT_OFF = 1, TOD_AUTOLOOT_CONSUMABLES = 2 };
+
 typedef struct tod_game_cmd {
     bool dismiss_dialogue;
     int8_t move_dx, move_dy; /* -1..1 */
@@ -200,12 +203,16 @@ typedef struct tod_game_cmd {
     bool click_secondary;
     int8_t select_hero; /* -1 or 0..3 */
     bool attack_pressed, interact_pressed, pickup_pressed;
+    uint8_t auto_loot_mode;
     bool use_hp_potion, use_ki_potion;
+    bool use_antidote, use_restorative;
     int8_t equip_inv_idx; /* -1 or 0..23 */
     uint8_t equip_target; /* 0 = auto living owner, 1..4 = party hero 0..3 */
     int8_t teleport_gate_idx; /* -1 or 0..15 */
     int8_t seat_move_dx[TOD_GAME_PARTY], seat_move_dy[TOD_GAME_PARTY];
     bool seat_attack[TOD_GAME_PARTY];
+    bool pad_target_valid[TOD_GAME_PARTY];
+    int32_t pad_target[TOD_GAME_PARTY];
     int8_t cube_recipe; /* 0 = none, 1..4 = tod_cube_recipe + 1 */
     int8_t stash_transfer_idx, inv_to_stash_idx; /* 0 = none, 1..max = slot + 1 */
     bool reset_world_pressed, toggle_loot_highlight;
@@ -271,6 +278,7 @@ typedef struct tod_game {
     tod_game_gate gates[TOD_GAME_MAX_GATES];
     size_t gate_count;
     int32_t gold, health_potions, ki_potions;
+    int32_t antidote_potions, restorative_potions;
     uint32_t kills, transitions;
     char messages[TOD_GAME_MAX_MSGS][96];
     size_t msg_head;
@@ -344,6 +352,8 @@ int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
                        size_t max_pts, size_t *out_len);
 uint64_t tod_game_digest(const tod_game *g);
 int tod_game_save_encode(const tod_game *g, uint8_t **out_buf, size_t *out_len);
+int tod_game_save_peek_summary(const uint8_t *buf, size_t len, char *level_out, size_t level_cap,
+                               int *hero_level_out, uint64_t *gold_out);
 int tod_game_save_peek_identity(const uint8_t *buf, size_t len, bool *out_endgame,
                                 uint64_t *out_profile_id, uint64_t *out_clan_id,
                                 uint64_t *out_clan_nonce);

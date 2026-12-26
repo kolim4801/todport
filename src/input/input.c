@@ -113,6 +113,7 @@ static void set_defaults(tod_input *in)
 void tod_input_init(tod_input *in)
 {
   set_defaults(in);
+  in->focused = true;
 }
 
 void tod_input_set_viewport(tod_input *in, int w, int h)
@@ -264,7 +265,8 @@ static void recompute_pad_move(tod_input *in, int idx)
   y = in->pad_axis_y[idx];
   len = sqrtf(x * x + y * y);
   if (len > dz) {
-    scale = (len - dz) / (len * (1.0f - dz));
+    float t = (len - dz) / (1.0f - dz);
+    scale = t * (0.65f + 0.35f * t) / len;
     dx += x * scale;
     dy += y * scale;
   }
@@ -499,6 +501,13 @@ static void handle_pad(tod_input *in, const tod_event *ev)
   }
 }
 
+int32_t tod_input_take_wheel(tod_input *in)
+{
+  int32_t wheel = in->wheel_y;
+  in->wheel_y = 0;
+  return wheel;
+}
+
 int tod_input_handle_event(tod_input *in, const tod_event *ev)
 {
   switch (ev->type) {
@@ -514,8 +523,13 @@ int tod_input_handle_event(tod_input *in, const tod_event *ev)
     in->mkb.pointer_x = in->mouse_x;
     in->mkb.pointer_y = in->mouse_y;
     return 1;
-  case TOD_EV_MOUSE_WHEEL:
-    return 0; /* menus scroll later (L3 UI); translation already in place */
+  case TOD_EV_MOUSE_WHEEL: {
+    int64_t sum = (int64_t)in->wheel_y + (int64_t)ev->value;
+    if (sum > INT32_MAX) sum = INT32_MAX;
+    if (sum < INT32_MIN) sum = INT32_MIN;
+    in->wheel_y = (int32_t)sum;
+    return 1;
+  }
   case TOD_EV_TOUCH:
     handle_touch(in, ev);
     return 1;
@@ -534,6 +548,8 @@ int tod_input_handle_event(tod_input *in, const tod_event *ev)
     in->pads[slot].present = 1;
     in->pads[slot].id = ev->device;
     snprintf(in->pads[slot].name, sizeof in->pads[slot].name, "%s", ev->name);
+    in->pad_event = 1;
+    snprintf(in->pad_event_name, sizeof in->pad_event_name, "%s", in->pads[slot].name);
     in->pads[slot].seat = adopt_seat(in);
     tod_log(TOD_LOG_INFO, "input: \"%s\" adopted seat %d", in->pads[slot].name,
             in->pads[slot].seat);
@@ -544,10 +560,13 @@ int tod_input_handle_event(tod_input *in, const tod_event *ev)
 
     if (idx < 0)
       return 0;
+    in->pad_event = -1;
+    snprintf(in->pad_event_name, sizeof in->pad_event_name, "%s", in->pads[idx].name);
     remove_pad(in, idx);
     return 1; /* the seat frees with the device */
   }
   case TOD_EV_FOCUS:
+    in->focused = ev->down != 0;
     /* releases outside the window are invisible: on focus loss nothing we
      * believe held can be trusted anymore */
     if (!ev->down)

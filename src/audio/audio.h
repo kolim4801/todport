@@ -39,8 +39,15 @@ typedef struct tod_audio_mixer {
   const tod_audio_clip *music_clip;
   uint32_t music_pos;
   uint32_t music_fade;
+  uint32_t music_fade_total;
   bool music_loop;
+  const tod_audio_clip *fade_clip;
+  uint32_t fade_pos;
+  uint32_t fade_rem;
+  uint32_t fade_total;
+  bool fade_loop;
   tod_audio_reverb_preset reverb_preset;
+  uint32_t reverb_silent_frames;
   tod_audio_reverb reverb;
 } tod_audio_mixer;
 
@@ -58,7 +65,9 @@ typedef struct tod_audio_system {
   size_t cache_bytes;
   uint64_t cache_clock;
   tod_audio_clip music;
+  tod_audio_clip prev_music;
   char music_path[256];
+  void *music_loader;
 } tod_audio_system;
 
 const char *tod_audio_component(void);
@@ -73,7 +82,8 @@ void tod_audio_mixer_set_volumes(tod_audio_mixer *m, int master, int music, int 
  * Returns 0 if played, 1 if the voice pool is full, or -1 for an empty clip. */
 int tod_audio_mixer_play_clip(tod_audio_mixer *m, const tod_audio_clip *clip,
                              uint8_t gain, int8_t pan, bool loop);
-/* Mixer clips are borrowed. Pass NULL to clear the music track. */
+/* Music clips are borrowed through the end of playback or crossfade.
+ * Pass NULL to clear both tracks. */
 void tod_audio_mixer_set_music(tod_audio_mixer *m, const tod_audio_clip *clip);
 void tod_audio_mixer_set_music_ex(tod_audio_mixer *m, const tod_audio_clip *clip, bool loop);
 void tod_audio_mixer_stop_clip(tod_audio_mixer *m, const tod_audio_clip *clip);
@@ -84,6 +94,8 @@ void tod_audio_mixer_mix(tod_audio_mixer *m, int16_t *out_stereo, uint32_t frame
  * internally. A NULL VFS permits mixer-only use. */
 int tod_audio_init(tod_audio_system *sys, const tod_vfs *vfs, bool open_device);
 void tod_audio_shutdown(tod_audio_system *sys);
+/* Call on the control thread to install decoded music and release retired clips. */
+void tod_audio_poll(tod_audio_system *sys);
 void tod_audio_set_volumes(tod_audio_system *sys, int master, int music, int sfx,
                            bool muted);
 /* Gain and pan use the same clamped percentage ranges as mixer clips.

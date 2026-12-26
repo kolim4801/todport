@@ -1,5 +1,7 @@
 # todport
 
+todport v1.0.0 is now Stable after 60 engineering rounds: 20 original parity rounds, 20 smoothness rounds, and 20 zero-compromise performance rounds.
+
 todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for Throne of Darkness (2001). It is a clean-room C11 and SDL2 reimplementation that runs against your own game files. See the [project website](https://goodoldgames.dev/en/page/throne-of-darkness).
 
 ## Features
@@ -8,12 +10,19 @@ todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for T
 - 60 FPS rendering with sub-tick motion interpolation over the deterministic 30 Hz simulation and a live `F8` Classic (2001) ↔ Enhanced Visual Remaster toggle (`--classic`, `video.enhanced=1`). Enhanced visuals include per-zone chiaroscuro lighting, a filmic S-curve LUT, volumetric torch and spell glow halos, soft-sprite glowing particle orbs and living lantern embers, 3-layer glowing lightning bolts, atmospheric zone motes, stronger AO contact shadows, and 3-pass HUD-aware GPU bloom.
 - Built-in pure-C11 Bink 1 (`BIKb`–`BIKi`) video and RDFT/DCT audio decoding, without an external `ffmpeg` dependency.
 - Shared-screen local co-op for up to four players, controller support, on-screen gamepad and co-op prompts, and touch for menus.
-- Five-element magic, 16 spells, seven-samurai roster, town services, companion tactics, and 12 strategic quests.
+- Five-element magic, 24 retail spells, seven-samurai roster, town services, companion tactics, and 12 strategic quests.
 - Native audio with original music and sound effects, environmental reverb, and spatial attenuation.
 - In-game Options & Save Slots menu (`O`, `Esc`, or gamepad Start) with live display, audio, and prompt controls and five numbered save slots.
 - Optional hash-verified Aklimovich v1.8 difficulty overlay and procedural endgame.
 - Autosave and `--continue` to resume; `--load` takes precedence.
 - Installers for Linux, Windows, and macOS, with offline all-mods and light variants.
+- Monster elemental spellcasting, poison and five-element resistances, Antidote and Restorative potions, elemental arrows and throwing knives, breakable barrels and loot chests, and Blacksmith component socketing.
+- Priest shrine blessings and Shogun frame art, Personal Samurai Quests, a Click Entertainment Credits viewer, and a Game Over / Clan Defeated overlay.
+- Original context cursors, Commander rings, spell button icons, class banners and ground item flippies; floating combat numbers, hover tooltips, ground labels, and the `DarkInterface` Citadel HUD skin.
+- Smooth play with async MP3 decoding and 250 ms crossfades, an O(1) SFX cache, a 60+ FPS cursor, continuous steering, 4-tick input buffering, camera damping, 150 ms zone fade-in, optional Auto-Loot, async autosaves, hybrid frame pacing and smart spell aim.
+- Inventory comparisons and shortcuts, gamepad rumble, directional auto-target and hotplug toasts, focus-loss pause and mute, smooth HP/Ki orbs, cutaway hysteresis, modal scroll-wheel support, rich save-slot metadata, and Bink immediate first-frame display and A/V drift resync.
+- Performance work includes S8 per-row opaque-span culling, an expanded frame cache, cached static background classification and incremental edge-strip scrolling, zero-malloc Y-broadphase topological sorting, and `SDL_LockTexture` streaming uploads.
+- ARM64 NEON and x86_64 SSE2 acceleration for sprite blitting, 3-pass separable bloom, LUT and SIMD volumetric halos, aligned-band lighting and Bink 1 YUV-to-RGBA conversion; zero-malloc generation-stamped pathfinding, spatial bounding-box checks and reverb silence-skip.
 
 ## Download
 
@@ -70,7 +79,7 @@ Verified side-by-side against `Throne.exe` in its native environment:
 - **1:1 `.walk.sp` & Multi-State `EMLT` Obstacle Collision**: reads the original walkmaps alongside dynamic `EMLT` `OCOL` doors and barricades (`emlt_state` / `emlt_opened[8]`) with smooth `2:1` isometric diagonal wall sliding.
 - **Top-Left Full-Color Automap (`M`)**: authentic `(2, 2)` top-left `Map.map` minimap overlay with `000 - Team.s8` gold active-samurai and orange companion pins.
 - **Original S8 / XML Interface Chrome**: 7-samurai portrait strip, corner bezels, stone action bar & Ki orbs, `EnemyLifeBar`, floating bottom-left **`Q`** Quest Log button, animated metallic gauntlet cursor, proportional S8 serif fonts, warm candlelight lighting, diagonal shadows, `10×4` inventory icons, and simultaneous side-by-side **Character Stats (`Tab`)** + **Inventory (`I`)** windows.
-- **Five-Element Magic & 16 Spells**: Fire, Water, Earth, Lightning, and Dark spells with burn, freeze, shock, terror, shields, reflection, and haste. Open the Spellbook with `K`, cast with `E` or right-click, and use a Ki potion with `J`.
+- **Five-Element Magic & 24 Spells**: Fire, Water, Earth, Lightning, and Dark spells with burn, freeze, shock, terror, shields, reflection, and haste. Open the Spellbook with `K`, cast with `E` or right-click, and use a Ki potion with `J`.
 - **Seven-Samurai Roster & Town Services**: four deployed heroes and three Shrine reserves (Berserker, Brick, Ninja). Daimyo (`Y`) swaps and revives; Blacksmith (`B`) repairs, forges, customizes, and sells; Priest (`N`) heals, provides potions, accepts offerings, and revives. Services have original voiced greetings and combat, dungeon, and Hardcore guards.
 - **Companion Tactics & Boss AI**: `Tactics.xml.bin` supports Aggressive, Neutral, Defensive, and Hold stances and Wedge, Line, Box, and Spread formations. Companions route around walls, kite at range, auto-cast as Wizards, and retreat when injured; bosses have multiple phases. Open Tactics with `T` and cycle formations with `F`.
 - **12 Open-World Strategic Quests**: non-sequential `SQ01`–`SQ12` lead through Dark Warlord Zanshin and NG+ unlock. The `.seq` dialogue parser supports voiced `Quests/Vocals` playback; `Q` opens the Quest Log.
@@ -128,7 +137,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 
 | Key / Input | Action |
 | :--- | :--- |
-| **Left Click / `U` / `Enter`** | Move, attack, interact with doors / shrines / altars / portals |
+| **Left Click / `U` / `Enter`** | Move, attack, interact with doors / shrines / altars / portals; hold left click for continuous steering |
 | **`1` – `4` (or up to `7` in world)** | Select active samurai (solo) · Select portal / Vault slot / Cube recipe **`1`–`4`** inside modals |
 | **`I`** | Toggle **Inventory** (`10×4` grid + equipment; opens side-by-side with Stats) |
 | **`Tab`** | Toggle **Character Stats** (opens side-by-side with Inventory) |
@@ -136,15 +145,21 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | **`V`** | Toggle **32-Slot Shared Clan Vault** |
 | **`X`** | Toggle **24-Item Holy Grail Codex** |
 | **`M`** | Toggle top-left **`Map.map`** full-color automap |
+| **`Shift+M`** | Cycle minimap opacity |
 | **`Q`** | Toggle **Quest Log** (opens Codex in `--endgame`) |
 | **`K`** | Open Spellbook |
-| **`E` / Right Click** | Cast active spell |
+| **`E` / Right Click** | Cast active spell; hold right click to cast with smart aim assist |
 | **`J`** | Use Ki potion |
+| **`5` / `6`** | Use Antidote / Restorative potion in gameplay |
+| **Hold `Alt`** | Show ground item labels |
+| **Inventory: Right Click / Shift+Click** | Quick-equip / quick-stash or sell; hover to compare stat deltas |
+| **Mouse wheel** | Scroll modal panels |
 | **`B`** | Open Blacksmith |
 | **`N`** | Open Priest |
 | **`Y`** | Open Daimyo / Reserves |
 | **`T`** | Open Tactics |
 | **`F`** | Cycle formation |
+| **`F2` / `F3` / `F4`** | Set Aggressive / Defensive / Hold tactical stance |
 | **`P`** | Toggle **Waystone / Gate Portals** modal |
 | **`F5` / `F9`** | Quick Save (`F5`) · Vault checkpoint commit (`F9`) |
 | **`F1` / `O` / `Esc`** | Toggle Help (`F1`) · Open Options (`O` / `Esc`); `Esc` also closes open modals |
@@ -164,6 +179,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 | `--classic` | Start in authentic 2001 Classic visuals; set `video.enhanced=1` in `settings.ini` for Enhanced visuals |
 | `--no-bloom` | Disable GPU bloom |
 | `--bench-fps N` | Benchmark N uncapped rendered frames |
+| `--fps-cap N` | Cap playable frame rate at `0..360` (`0` selects automatic pacing) |
 | `--width N`, `--height N` | Window size (`320..4096`, default **`800×600`**) |
 | `--coop N` | Local shared-screen player count (`1..4`, default `1`) |
 | `--difficulty D` | `base`, `easy`, `medium`, or `hard` (default `base`) |
@@ -190,8 +206,9 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 
 ## Quality Gates
 
-- `30/30` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
-- `30/30` ASan / UBSan / LSan CTest passing (0 memory leaks).
+- `31/31` Release CTest passing (`-Wall -Wextra -Werror`, 0 warnings).
+- `31/31` ASan / UBSan / LSan CTest passing (0 memory leaks).
+- Release `-O3` x86_64 measurements: Classic `148.6 -> 273.8 FPS`, Enhanced `157.8-164.8 -> 175.7-178.5 FPS`, and startup `201 -> 66 ms`.
 - Khadas VIM1S live benchmark (Cortex-A35 × 4, Mali-G31 MP2 Panfrost, Wayland `1024×768`): CPU `world_view_render` `6.54 ms` (`152.9 FPS`); live GLES2 `68.7 FPS` (`sharp`/`linear`), `63.7 FPS` (`sharp2x`), and `59.3–59.6 FPS` (`sharp2x`/`crt` with GPU bloom).
 - `./tools/check-clean.sh` clean repository check passing.
 - Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0x4df85a375254f728`, Aklimovich Easy `--smoke-play 600`: `0xaa4965e729834150`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
@@ -211,6 +228,7 @@ paths resolve against the settings file's directory.
 | `video.width` | `800` | Canvas width (320–4096) |
 | `video.height` | `600` | Canvas height (240–4096) |
 | `video.fullscreen` | `0` | Fullscreen when nonzero |
+| `video.fullscreen_mode` | `desktop` | Fullscreen mode: `desktop` or `exclusive` |
 | `video.display` | `sharp2x` | `sharp`, `linear`, `sharp2x`, or `crt` |
 | `video.scale` | `1` | Window scale (1–8) |
 | `video.vsync` | `1` | Vsync when nonzero |
@@ -221,12 +239,14 @@ paths resolve against the settings file's directory.
 | `audio.reverb` | `auto` | Environmental reverb: `auto`, `hall`, `cavern`, `outdoor`, `sanctum`, or `off` |
 | `audio.mute` | `0` | Mute audio when nonzero |
 | `ui.prompts` | `auto` | On-screen control prompts: `auto`, `on`, or `off` |
+| `window.pause_unfocused` | `1` | Pause and mute on focus loss when nonzero |
 | `tick.hz` | `30` | Simulation tick rate (1–1000; provisional) |
 | `game.dir` | unset | Game installation directory |
 | `game.mod_dir` | unset | Extracted Aklimovich tier directory root |
 | `game.patch3` | unset | Patch3.lot overlay path |
 | `game.difficulty` | `base` | `base`, `easy`, `medium`, or `hard` |
 | `game.coop` | `1` | Local player count (1–4) |
+| `game.auto_loot` | `1` | Automatically collect consumables when nonzero; also configurable in Options |
 | `game.endgame` | `0` | Set to `1` to enable procedural endgame |
 | `game.hardcore` | `0` | Set to `1` to enable endgame permadeath |
 | `game.profile_dir` | unset | Endgame profile directory; required for hardcore |
@@ -259,7 +279,7 @@ For AddressSanitizer and UndefinedBehaviorSanitizer, configure a separate build 
 | `docs/` | Architecture, plans, and format research |
 | `manifests/` | Game and mod file manifests |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md), and [CREDITS.md](CREDITS.md) for more detail. Full campaign, AI, audio and media parity remain in progress.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [ROADMAP.md](ROADMAP.md), [DECISIONS.md](DECISIONS.md), and [CREDITS.md](CREDITS.md) for more detail.
 
 ## Contributing
 

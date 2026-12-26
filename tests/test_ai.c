@@ -2,6 +2,7 @@
 #include "ai/ai.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "check failed: %s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 int main(void) {
     int32_t x[4],y[4];
@@ -40,6 +41,24 @@ int main(void) {
     CHECK(tod_game_segment_open(g,h->x,h->y,a->x,a->y));
     h->x=200*65536; h->y=200*65536; g->party[0].x=h->x; g->party[0].y=h->y;
     a->x=350*65536; a->y=200*65536; h->path_len=h->path_idx=0; h->anim=TOD_ANIM_NEUTRAL;
+    g->walk.width=g->walk.height=100; g->walk.grid_bytes=1250;
+    g->walk.grid=calloc(g->walk.grid_bytes,1); CHECK(g->walk.grid);
+    g->stripped.uv_bbox[0]=-100; g->stripped.uv_bbox[3]=100; g->has_walk=true;
+    g->level_loaded=true; g->party[1].alive=false;
+    CHECK(tod_game_segment_open(g,a->x,a->y,h->x,h->y));
+    const char *casters[] = {"SpiderWitch", "Monk"};
+    const tod_element elements[] = {TOD_ELEM_WATER, TOD_ELEM_LIGHTNING};
+    for (size_t j=0;j<2;++j) {
+        a->display_name[0]='\0'; memset(g->projs,0,sizeof g->projs); snprintf(a->id,sizeof a->id,"%s",casters[j]);
+        a->spell_cd=a->attack_cd=0; tod_ai_tick(g);
+        bool found=false;
+        for (size_t i=0;i<TOD_GAME_MAX_PROJ;++i) {
+            const tod_game_proj *p=&g->projs[i];
+            if (p->active && !p->from_party && p->element==elements[j]) found=true;
+        }
+        CHECK(found);
+    }
+    g->level_loaded=false; g->party[1].alive=true; memset(g->projs,0,sizeof g->projs); a->spell_cd=0;
     g->party[1].spell_cd=0; g->party[1].ki=g->party[1].max_ki=100; g->party[1].spell_lvl[TOD_SPELL_FIRE_BALL]=1;
     snprintf(g->party[1].id,sizeof g->party[1].id,"Wizard"); tod_ai_tick(g); CHECK(g->party[1].spell_cd>0);
     snprintf(a->id,sizeof a->id,"Warlord"); a->hp=70; tod_ai_tick(g); CHECK(a->boss_phase==1);

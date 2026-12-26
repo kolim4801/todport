@@ -9,6 +9,13 @@ int main(void)
     CHECK(g && loaded);
     tod_game_init_synthetic(g, 42, 640, 480);
     tod_game_init_synthetic(loaded, 43, 640, 480);
+    uint64_t digest = tod_game_digest(g);
+    g->party[0].status.poison_ticks = 1; CHECK(tod_game_digest(g) != digest);
+    g->party[0].status.poison_ticks = 0; g->party[0].status.poison_dmg = 1; CHECK(tod_game_digest(g) != digest);
+    g->party[0].status.poison_dmg = 0; g->party[0].status.poison_owner = 1; CHECK(tod_game_digest(g) != digest);
+    g->party[0].status.poison_owner = 0; g->antidote_potions = 1; CHECK(tod_game_digest(g) != digest);
+    g->antidote_potions = 0; g->restorative_potions = 1; CHECK(tod_game_digest(g) != digest);
+    g->restorative_potions = 0; CHECK(tod_game_digest(g) == digest);
     g->actor_count = 0;
     g->party[0].hp = 1; g->gold = 100;
     g->inv[0].durability = 13;
@@ -60,12 +67,46 @@ int main(void)
     CHECK(g->party[0].hp == g->party[0].max_hp && !g->party[0].status.burn_ticks);
     CHECK(tod_services_exec(g, TOD_SVC_PRIEST_BUY_HP, 0, 0));
     CHECK(tod_services_exec(g, TOD_SVC_PRIEST_BUY_KI, 0, 0));
+    int32_t gold = g->gold;
+    CHECK(tod_services_exec(g, TOD_SVC_PRIEST_BUY_ANTIDOTE, 0, 0));
+    CHECK(tod_services_exec(g, TOD_SVC_PRIEST_BUY_RESTORATIVE, 0, 0));
+    CHECK(g->gold == gold - 155 && g->antidote_potions == 1 && g->restorative_potions == 1);
+    tod_game_cmd cmd = TOD_GAME_CMD_IDLE;
+    g->party[0].status.poison_ticks = 40; g->party[0].status.poison_dmg = 5;
+    cmd.use_antidote = true; tod_game_tick(g, &cmd);
+    CHECK(!g->antidote_potions && !g->party[0].status.poison_ticks && !g->party[0].status.poison_dmg);
+    cmd.use_antidote = false; cmd.use_restorative = true;
+    g->party[0].hp = 1; g->party[0].ki = 1;
+    g->party[0].status.poison_ticks = 40; g->party[0].status.poison_dmg = 5;
+    g->party[0].status.burn_ticks = 40; g->party[0].status.burn_dmg = 5;
+    tod_game_tick(g, &cmd);
+    CHECK(!g->restorative_potions && g->party[0].hp == g->party[0].max_hp && g->party[0].ki == g->party[0].max_ki);
+    CHECK(!g->party[0].status.poison_ticks && !g->party[0].status.burn_ticks && !g->party[0].status.burn_dmg);
+    g->inv[3] = (tod_game_item){.occupied = true, .kind = TOD_LOOT_COMPONENT, .equipped_by = -1};
+    bonus = g->inv[0].bonus_dmg; gold = g->gold;
+    CHECK(!tod_services_exec(g, TOD_SVC_SMITH_SOCKET, 0, 0));
+    CHECK(tod_services_exec(g, TOD_SVC_SMITH_SOCKET, 0, 3));
+    CHECK(g->gold == gold - 75 && !g->inv[3].occupied && g->inv[0].bonus_dmg == bonus + 5);
+    CHECK(!strcmp(g->inv[0].affix_tag, "Socketed"));
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
+        g->party[i].status.poison_ticks = 40; g->party[i].status.poison_dmg = 5;
+    }
+    g->party[0].status.shield_ticks = 1000; g->party[0].status.shield_power = 30;
     CHECK(tod_services_exec(g, TOD_SVC_PRIEST_OFFERING, 0, 0));
-    CHECK(g->party[0].status.shield_ticks == 600 && g->audio_event_count > 0);
+    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) if (g->party[i].alive) {
+        CHECK(g->party[i].status.shield_ticks >= 900 && g->party[i].status.shield_power >= 8);
+        CHECK(g->party[i].status.haste_ticks >= 450);
+        CHECK(!g->party[i].status.poison_ticks && !g->party[i].status.poison_dmg);
+    }
+    CHECK(g->party[0].status.shield_ticks == 1000 && g->party[0].status.shield_power == 30 && g->audio_event_count > 0);
     g->inv[0].durability = 37; g->reserves[0].status.shield_ticks = 123;
+    g->antidote_potions = 2; g->restorative_potions = 3;
+    g->party[0].status.poison_ticks = 42; g->party[0].status.poison_dmg = 7;
     uint8_t *buf = NULL; size_t len = 0;
     CHECK(tod_game_save_encode(g, &buf, &len) == 0);
     CHECK(tod_game_save_decode(loaded, buf, len) == 0);
+    CHECK(loaded->antidote_potions == 2 && loaded->restorative_potions == 3);
+    CHECK(loaded->party[0].status.poison_ticks == 42 && loaded->party[0].status.poison_dmg == 7);
     CHECK(!strcmp(loaded->reserves[0].id, "Leader") && loaded->reserves[0].status.shield_ticks == 123);
     CHECK(loaded->inv[0].equipped_by == 4 && loaded->inv[0].durability == 37 && loaded->inv[0].max_durability == 100);
     free(buf); tod_game_shutdown(g); tod_game_shutdown(loaded); free(g); free(loaded); return 0;

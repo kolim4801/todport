@@ -370,6 +370,10 @@ static const struct {
   [TOD_KEY_5] = { TOD_KEY_5,       "5",       SDLK_5 },
   [TOD_KEY_6] = { TOD_KEY_6,       "6",       SDLK_6 },
   [TOD_KEY_7] = { TOD_KEY_7,       "7",       SDLK_7 },
+  [TOD_KEY_RALT] = { TOD_KEY_RALT,    "ralt",    SDLK_RALT },
+  [TOD_KEY_F2] = { TOD_KEY_F2,      "f2",      SDLK_F2 },
+  [TOD_KEY_F3] = { TOD_KEY_F3,      "f3",      SDLK_F3 },
+  [TOD_KEY_F4] = { TOD_KEY_F4,      "f4",      SDLK_F4 },
 };
 
 static const char *const g_pad_names[TOD_PAD_BUTTONS] = {
@@ -472,6 +476,13 @@ static struct {
   SDL_GameController *ctl;
   int id; /* SDL_JoystickID instance id */
 } g_ctl[TOD_CTL_OPEN];
+
+void tod_platform_rumble(uint32_t device_id, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms)
+{
+  for (int i = 0; i < TOD_CTL_OPEN; ++i)
+    if (g_ctl[i].ctl && (!device_id || (uint32_t)g_ctl[i].id == device_id))
+      (void)SDL_GameControllerRumble(g_ctl[i].ctl, low_freq, high_freq, duration_ms);
+}
 
 size_t tod_event_pads(uint32_t *ids, size_t max)
 {
@@ -599,7 +610,13 @@ void tod_window_set_fullscreen(tod_window *w, bool on)
 {
   if (!w || !w->window)
     return;
-  (void)SDL_SetWindowFullscreen((SDL_Window *)w->window, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+  (void)SDL_SetWindowFullscreen((SDL_Window *)w->window,
+      on ? (w->fullscreen_exclusive ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_FULLSCREEN_DESKTOP) : 0);
+}
+
+void tod_window_set_fullscreen_mode(tod_window *w, bool exclusive)
+{
+  if (w) w->fullscreen_exclusive = exclusive;
 }
 
 bool tod_window_is_fullscreen(const tod_window *w)
@@ -621,7 +638,12 @@ static void translate(SDL_Event *e)
     ev.type = TOD_EV_KEY;
     ev.down = e->type == SDL_KEYDOWN;
     ev.code = (int16_t)(e->key.keysym.scancode == SDL_SCANCODE_F8 ?
-                        TOD_KEY_F8 : key_from_sdl((int)e->key.keysym.sym));
+                        TOD_KEY_F8 :
+                        e->key.keysym.scancode == SDL_SCANCODE_RALT ? TOD_KEY_RALT :
+                        e->key.keysym.scancode == SDL_SCANCODE_F2 ? TOD_KEY_F2 :
+                        e->key.keysym.scancode == SDL_SCANCODE_F3 ? TOD_KEY_F3 :
+                        e->key.keysym.scancode == SDL_SCANCODE_F4 ? TOD_KEY_F4 :
+                        key_from_sdl((int)e->key.keysym.sym));
     if (e->key.repeat)
       return; /* edges only — held state lives in the input layer */
     ev_push(&ev);

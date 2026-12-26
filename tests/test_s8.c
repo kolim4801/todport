@@ -257,17 +257,32 @@ static int test_mode0_embedded_alpha_and_pivot(void)
     CHECK(crop.offset_x == 2 && crop.offset_y == 1);
     CHECK(crop.canvas_width == 10 && crop.canvas_height == 8);
     CHECK(memcmp(crop.rgba, expected, sizeof expected) == 0);
+    for (size_t y = 0; y < crop.height; ++y) {
+        size_t first = crop.width, last = 0;
+        for (size_t x = 0; x < crop.width; ++x)
+            if (pixel(&crop, x, y)[3]) {
+                if (first == crop.width) first = x;
+                last = x + 1;
+            }
+        CHECK(crop.row_min_x[y] == first && crop.row_max_x[y] == last);
+    }
 
     CHECK(tod_s8_decode_frame(sprite, 0, NULL, true, &canvas) == TOD_S8_OK);
     CHECK(canvas.width == 10 && canvas.height == 8 && canvas.rgba_size == 320);
     CHECK(canvas.offset_x == 0 && canvas.offset_y == 0);
     for (size_t y = 0; y < canvas.height; ++y) {
+        size_t first = canvas.width, last = 0;
         for (size_t x = 0; x < canvas.width; ++x) {
             const uint8_t *rgba = clear;
             if (x >= 2 && x < 7 && y >= 1 && y < 5)
                 rgba = pixel(&crop, x - 2, y - 1);
             CHECK(memcmp(pixel(&canvas, x, y), rgba, 4) == 0);
+            if (rgba[3]) {
+                if (first == canvas.width) first = x;
+                last = x + 1;
+            }
         }
+        CHECK(canvas.row_min_x[y] == first && canvas.row_max_x[y] == last);
     }
 
     tod_s8_image_free(&canvas);

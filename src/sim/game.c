@@ -3,6 +3,7 @@
 #include "fmt/xml_bin.h"
 
 #include <inttypes.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,18 @@ static uint32_t dist_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2)
 {
     return (uint32_t)isqrt_u64(squared_distance((int64_t)px(x1) - px(x2),
                                                (int64_t)px(y1) - px(y2)));
+}
+
+/* dist_px floors each coordinate before taking the integer square root. */
+static bool within_box_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2,
+                          uint32_t range)
+{
+    int64_t limit = range;
+    int64_t dx = (int64_t)px(x1) - px(x2);
+    if (dx > limit || dx < -limit)
+        return false;
+    int64_t dy = (int64_t)px(y1) - px(y2);
+    return dy <= limit && dy >= -limit;
 }
 
 uint32_t tod_game_dist_px(int64_t x1, int64_t y1, int64_t x2, int64_t y2)
@@ -1662,6 +1675,8 @@ static int32_t nearest_hostile(const tod_game *g, int64_t x, int64_t y, uint32_t
         const tod_game_actor *a = &g->actors[i];
         if (!a->active || !a->alive || !a->hostile)
             continue;
+        if (!within_box_px(x, y, a->x, a->y, range))
+            continue;
         uint32_t d = dist_px(x, y, a->x, a->y);
         if (d <= range && (found < 0 || d < range) &&
             (!require_los || segment_step_open(g, x, y, a->x, a->y))) {
@@ -1672,18 +1687,22 @@ static int32_t nearest_hostile(const tod_game *g, int64_t x, int64_t y, uint32_t
     return found;
 }
 
-static void pickup_loot(tod_game *g, const tod_game_hero *h)
+static void pickup_loot(tod_game *g, const tod_game_hero *h, bool consumables_only)
 {
     for (size_t i = 0; i < TOD_GAME_MAX_LOOT; ++i) {
         tod_game_loot *loot = &g->loot[i];
-        if (!loot->active || dist_px(h->x, h->y, (int64_t)loot->x * FP,
-                                     (int64_t)loot->y * FP) > 36)
+        if (!loot->active || !within_box_px(h->x, h->y, (int64_t)loot->x * FP,
+                                             (int64_t)loot->y * FP, consumables_only ? 42u : 36u) ||
+            dist_px(h->x, h->y, (int64_t)loot->x * FP,
+                                     (int64_t)loot->y * FP) > (consumables_only ? 42u : 36u))
             continue;
         int32_t *count = NULL;
         switch (loot->kind) {
         case TOD_LOOT_GOLD: count = &g->gold; break;
         case TOD_LOOT_HP_POTION: count = &g->health_potions; break;
         case TOD_LOOT_KI_POTION: count = &g->ki_potions; break;
+        case TOD_LOOT_ANTIDOTE: count = &g->antidote_potions; break;
+        case TOD_LOOT_RESTORATIVE: count = &g->restorative_potions; break;
         default: break;
         }
         if (count) {
@@ -1693,7 +1712,7 @@ static void pickup_loot(tod_game *g, const tod_game_hero *h)
                              loot->x, loot->y);
             continue;
         }
-        if (loot->kind < TOD_LOOT_SWORD || loot->kind > TOD_LOOT_UBER_FRAGMENT)
+        if (consumables_only || loot->kind < TOD_LOOT_SWORD || loot->kind > TOD_LOOT_UBER_FRAGMENT)
             continue;
         for (size_t j = 0; j < TOD_GAME_INV_MAX; ++j) {
             tod_game_item *item = &g->inv[j];
@@ -1774,6 +1793,24 @@ static tod_actor_anim move_toward(const tod_game *g, int64_t *x, int64_t *y, uin
     return tod_game_step_pos(g, x, y, dx, dy) ? TOD_ANIM_RUN : TOD_ANIM_NEUTRAL;
 }
 
+static tod_element ranged_element(const tod_game *g, size_t i)
+{
+    static const char *const tags[] = {"Fire", "Water", "Earth", "Lightning", "Dark"};
+    const tod_game_hero *h = &g->party[i];
+    for (size_t j = 0; j < TOD_GAME_INV_MAX; ++j) {
+        const tod_game_item *it = &g->inv[j];
+        if (!it->occupied || it->equipped_by != (int8_t)i || item_effective_slot(it) != TOD_SLOT_WEAPON || !it->durability) continue;
+        for (size_t k = 0; k < sizeof tags / sizeof tags[0]; ++k)
+            if (strstr(it->name, tags[k]) || strstr(it->affix_tag, tags[k])) return (tod_element)(TOD_ELEM_FIRE + k);
+        if (it->bonus_dmg >= 6 || strstr(it->name, "Socketed") || strstr(it->affix_tag, "Socketed") ||
+            strstr(it->name, "Reforged") || strstr(it->affix_tag, "Reforged")) return TOD_ELEM_FIRE;
+        break;
+    }
+    if (h->status.haste_ticks) return TOD_ELEM_LIGHTNING;
+    if (h->status.shield_ticks) return TOD_ELEM_EARTH;
+    return TOD_ELEM_PHYSICAL;
+}
+
 static void hero_strike(tod_game *g, size_t i, int32_t target, uint32_t distance)
 {
     tod_game_hero *h = &g->party[i];
@@ -1816,6 +1853,10 @@ static void hero_strike(tod_game *g, size_t i, int32_t target, uint32_t distance
             dy = dir[1] * stride;
         }
         *p = (tod_game_proj){.active = true, .from_party = true, .x = h->x, .y = h->y, .vx = dx, .vy = dy, .damage = dmg, .ttl = 24, .owner_hero = (uint8_t)i};
+        p->element = (uint8_t)ranged_element(g, i);
+        p->burn_ticks = p->element == TOD_ELEM_FIRE ? 60 : 0;
+        p->freeze_ticks = p->element == TOD_ELEM_WATER ? 45 : 0;
+        p->shock_ticks = p->element == TOD_ELEM_LIGHTNING ? 60 : 0;
         break;
     }
 }
@@ -1838,11 +1879,75 @@ static bool animate(tod_actor_anim *anim, uint16_t *tick, uint16_t *stun,
     return false;
 }
 
+static bool is_container_res(const char *name)
+{
+    static const char *const words[] = {"barrel", "chest", "crate", "urn", "box", "jar"};
+    for (; *name; ++name) for (size_t i = 0; i < sizeof words / sizeof words[0]; ++i) {
+        size_t j = 0;
+        while (words[i][j] && name[j] && tolower((unsigned char)name[j]) == words[i][j]) ++j;
+        if (!words[i][j]) return true;
+    }
+    return false;
+}
+
+static bool open_container(tod_game *g, const tod_game_hero *h, int radius,
+                           bool clicked, int32_t x, int32_t y)
+{
+    if (!g->level_loaded || !g->lex.sprites || !g->lex.resources) return false;
+    const tod_world_lex_sprite *best = NULL;
+    uint32_t best_dist = (uint32_t)radius + 1;
+    for (size_t i = 0; i < g->lex.sprite_count; ++i) {
+        const tod_world_lex_sprite *sp = &g->lex.sprites[i];
+        if (sp->emlt_id < 0 || sp->emlt_id >= 512 || sp->emlt_state || sp->alt_state ||
+            sp->res_idx >= g->lex.res_count || !is_container_res(g->lex.resources[sp->res_idx].name) ||
+            (g->emlt_opened[(unsigned)sp->emlt_id >> 6] & (UINT64_C(1) << ((unsigned)sp->emlt_id & 63)))) continue;
+        uint32_t d = dist_px(h->x, h->y, (int64_t)sp->x * FP, (int64_t)sp->y * FP);
+        if (clicked && dist_px((int64_t)x * FP, (int64_t)y * FP, (int64_t)sp->x * FP, (int64_t)sp->y * FP) > 44) continue;
+        int64_t tx = h->x, ty = h->y;
+        if (d > 16) {
+            tx += ((int64_t)sp->x * FP - h->x) * (d - 16) / d;
+            ty += ((int64_t)sp->y * FP - h->y) * (d - 16) / d;
+        }
+        if (d < best_dist && segment_step_open(g, h->x, h->y, tx, ty)) {
+            best = sp; best_dist = d;
+        }
+    }
+    if (!best) return false;
+    static const tod_loot_kind kinds[] = {TOD_LOOT_GOLD, TOD_LOOT_HP_POTION, TOD_LOOT_KI_POTION, TOD_LOOT_ANTIDOTE, TOD_LOOT_COMPONENT};
+    static const char *const names[] = {"Gold", "Health Potion", "Ki Potion", "Antidote", "Component"};
+    int count = roll_range(g, 1, 2);
+    int free_slots = 0;
+    for (size_t i = 0; i < TOD_GAME_MAX_LOOT; ++i)
+        if (!g->loot[i].active) ++free_slots;
+    if (free_slots < count) {
+        tod_game_push_msg(g, "Ground too crowded to open container");
+        return true;
+    }
+    g->emlt_opened[(unsigned)best->emlt_id >> 6] |= UINT64_C(1) << ((unsigned)best->emlt_id & 63);
+    for (int i = 0; i < count; ++i) {
+        tod_game_loot *loot = free_loot_slot(g);
+        if (!loot) break;
+        int k = roll_range(g, 0, 4);
+        *loot = (tod_game_loot){.active=true, .kind=kinds[k], .x=best->x, .y=best->y,
+                                .amount=k == 0 ? roll_range(g, 8, 24) : 1, .codex_id=UINT8_MAX};
+        copy_text(loot->name, sizeof loot->name, names[k]);
+    }
+    const char *name = g->lex.resources[best->res_idx].name;
+    bool barrel = false;
+    for (const char *s = name; *s; ++s) if (tolower((unsigned char)*s) == 'b' && is_container_res(s) &&
+        tolower((unsigned char)s[1]) == 'a' && tolower((unsigned char)s[2]) == 'r') { barrel = true; break; }
+    tod_game_push_msg(g, barrel ? "Smashed barrel!" : "Opened chest!");
+    push_audio_event(g, TOD_AUD_EV_PICKUP, h->id, h->armor_tier, h->weapon_slot, best->x, best->y);
+    return true;
+}
+
 static bool open_nearby_emlt(tod_game *g, const tod_game_hero *h,
                              int32_t radius, bool doors_only)
 {
-    if (!g || !g->level_loaded || !g->lex.ocols)
+    if (!g || !g->level_loaded)
         return false;
+    if (!doors_only && open_container(g, h, radius, false, 0, 0)) return true;
+    if (!g->lex.ocols) return false;
     int64_t best_d2 = (int64_t)radius * radius + 1;
     int32_t best_id = -1;
     int32_t best_x = 0, best_y = 0;
@@ -1900,6 +2005,11 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
     const bool manual_attack = !busy && (active ? cmd->attack_pressed : human && cmd->seat_attack[i]);
     if (!busy && !active && human)
         target = -1;
+    if (manual_attack && cmd->pad_target_valid[i] &&
+        cmd->pad_target[i] >= 0 && (size_t)cmd->pad_target[i] < g->actor_count &&
+        g->actors[cmd->pad_target[i]].active && g->actors[cmd->pad_target[i]].alive &&
+        g->actors[cmd->pad_target[i]].hostile)
+        target = cmd->pad_target[i];
     if (!busy && !human && !g->ai_hook)
         target = nearest_hostile(g, h->x, h->y, 200, false);
     else if (manual_attack && target < 0 && !h->is_ranged)
@@ -1925,7 +2035,7 @@ static void tick_hero(tod_game *g, size_t i, const tod_game_cmd *cmd)
             if (in_range || (!a && h->is_ranged))
                 hero_strike(g, i, target, d);
             else if (!a && !h->is_ranged)
-                open_nearby_emlt(g, h, 72, false);
+                open_nearby_emlt(g, h, 64, false);
         }
         h->anim = TOD_ANIM_ATTACK;
         return;
@@ -1999,8 +2109,10 @@ static void tick_hostile(tod_game *g, tod_game_actor *a)
     uint32_t range = a->status.terror_ticks ? UINT32_MAX : 280;
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
         tod_game_hero *hero = &g->party[i];
+        if (!hero->alive || !within_box_px(a->x, a->y, hero->x, hero->y, range))
+            continue;
         uint32_t d = dist_px(a->x, a->y, hero->x, hero->y);
-        if (hero->alive && d <= range && (!h || d < range)) {
+        if (d <= range && (!h || d < range)) {
             h = hero;
             range = d;
         }
@@ -2077,12 +2189,35 @@ static void tick_projectiles(tod_game *g)
                 for (size_t j = 0; j < g->actor_count; ++j) {
                     tod_game_actor *a = &g->actors[j];
                     if (!a->active || !a->alive || !a->hostile ||
-                        (j != (size_t)target && (!p->aoe_radius || dist_px(x, y, a->x, a->y) > p->aoe_radius ||
+                        (j != (size_t)target && (!p->aoe_radius || !within_box_px(x, y, a->x, a->y, p->aoe_radius) ||
+                                                 dist_px(x, y, a->x, a->y) > p->aoe_radius ||
                                                  !tod_game_segment_open(g, p->x, p->y, a->x, a->y)))) continue;
+                    int32_t hp_before = a->hp;
                     tod_spells_apply_hit(g, p->owner_hero, a, (tod_element)p->element, p->damage,
                                          p->burn_ticks, p->freeze_ticks, p->shock_ticks, p->knockback_px, p->chains_left);
+                    if (p->spell_id == TOD_SPELL_LEECH_HEALTH || p->spell_id == TOD_SPELL_LEECH_KI) {
+                        int32_t dealt = hp_before - (a->hp > 0 ? a->hp : 0);
+                        tod_game_hero *owner = &g->party[p->owner_hero];
+                        int32_t *value = p->spell_id == TOD_SPELL_LEECH_HEALTH ? &owner->hp : &owner->ki;
+                        int32_t cap = p->spell_id == TOD_SPELL_LEECH_HEALTH ? owner->max_hp : owner->max_ki;
+                        if (owner->alive && *value < cap) *value = (int32_t)clamp64((int64_t)*value + dealt / 2, 0, cap);
+                    }
                 }
             } else damage_actor(g, p->owner_hero, (size_t)target, p->damage);
+        } else if (!p->from_party && g->vfs) {
+            for (size_t j = 0; j < TOD_GAME_PARTY; ++j) {
+                tod_game_hero *hero = &g->party[j];
+                if (!hero->alive || !within_box_px(p->x, p->y, hero->x, hero->y, 28) ||
+                    dist_px(p->x, p->y, hero->x, hero->y) > 28 ||
+                    !tod_game_segment_open(g, p->x, p->y, hero->x, hero->y)) continue;
+                bool shielded = hero->status.shield_ticks && hero->status.shield_power > 0;
+                tod_game_damage_hero_elem(g, hero, p->damage, (tod_element)p->element);
+                if (p->element == TOD_ELEM_WATER && !shielded) {
+                    hero->status.poison_ticks = 150; hero->status.poison_dmg = 2;
+                }
+                p->active = false;
+                break;
+            }
         }
     }
 }
@@ -2376,6 +2511,20 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
             push_hero_audio(g, TOD_AUD_EV_POTION, oh);
         }
     }
+    if (cmd->use_antidote && g->antidote_potions > 0 && h->alive) {
+        --g->antidote_potions;
+        h->status.poison_ticks = 0; h->status.poison_dmg = 0;
+        push_hero_audio(g, TOD_AUD_EV_POTION, h);
+        tod_game_push_msg(g, "Antidote used");
+    }
+    if (cmd->use_restorative && g->restorative_potions > 0 && h->alive) {
+        --g->restorative_potions;
+        h->hp = h->max_hp; h->ki = h->max_ki;
+        h->status.poison_ticks = 0; h->status.poison_dmg = 0;
+        h->status.burn_ticks = 0; h->status.burn_dmg = 0;
+        push_hero_audio(g, TOD_AUD_EV_POTION, h);
+        tod_game_push_msg(g, "Restorative used");
+    }
     equip_item(g, cmd->equip_inv_idx, cmd->equip_target);
     idx = cmd->teleport_gate_idx;
     if (idx >= 0 && (size_t)idx < g->gate_count) {
@@ -2396,7 +2545,10 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
             clear_move(h);
             h->target_actor = nearest_hostile(g, (int64_t)cmd->click_world_x * FP,
                                                (int64_t)cmd->click_world_y * FP, 44, false);
-            if (h->target_actor < 0) {
+            if (h->target_actor < 0 && nearest_hostile(g, h->x, h->y, (uint32_t)h->range_px, true) < 0 &&
+                open_container(g, h, 64, true, cmd->click_world_x, cmd->click_world_y)) {
+                /* The click opened an adjacent container. */
+            } else if (h->target_actor < 0) {
                 size_t len = 0;
                 h->target_x = cmd->click_world_x;
                 h->target_y = cmd->click_world_y;
@@ -2415,9 +2567,9 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         if (g->coop_players > 1) {
             for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
                 if (g->party[i].alive)
-                    pickup_loot(g, &g->party[i]);
+                    pickup_loot(g, &g->party[i], false);
         } else if (h->alive) {
-            pickup_loot(g, h);
+            pickup_loot(g, h, false);
         }
     }
 
@@ -2459,8 +2611,13 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
     }
     tick_projectiles(g);
     tod_spells_tick_statuses(g);
-    if (h->alive)
-        pickup_loot(g, h);
+    if (cmd->auto_loot_mode == TOD_AUTOLOOT_CONSUMABLES) {
+        for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
+            if (human_seat(g, i) && g->party[i].alive)
+                pickup_loot(g, &g->party[i], true);
+    } else if (cmd->auto_loot_mode == TOD_AUTOLOOT_LEGACY && h->alive) {
+        pickup_loot(g, h, false);
+    }
     g->selected_actor = h->target_actor >= 0 && (size_t)h->target_actor < g->actor_count &&
                         g->actors[h->target_actor].alive ? h->target_actor : -1;
     tick_coop(g);

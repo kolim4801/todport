@@ -4,6 +4,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 typedef struct {
     const uint8_t *data;
@@ -661,6 +666,71 @@ static uint8_t clamp(int v)
     return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
+static void yuv_row(const uint8_t *yp, const uint8_t *up, const uint8_t *vp,
+                    const uint8_t *ap, unsigned width, uint8_t *out)
+{
+    unsigned x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    for (; x + 8 <= width; x += 8) {
+        uint8_t ub[8], vb[8];
+        for (unsigned i = 0; i < 8; ++i) {
+            ub[i] = up[(x + i) / 2];
+            vb[i] = vp[(x + i) / 2];
+        }
+        int16x8_t c = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(yp + x), vdup_n_u8(16)));
+        int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(ub), vdup_n_u8(128)));
+        int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(vb), vdup_n_u8(128)));
+        uint8x8x4_t rgba;
+        int16x4_t cl = vget_low_s16(c), ch = vget_high_s16(c);
+        int16x4_t ul = vget_low_s16(u), uh = vget_high_s16(u);
+        int16x4_t vl = vget_low_s16(v), vh = vget_high_s16(v);
+        int32x4_t yl = vaddq_s32(vmull_n_s16(cl, 298), vdupq_n_s32(128));
+        int32x4_t yh = vaddq_s32(vmull_n_s16(ch, 298), vdupq_n_s32(128));
+        uint16x8_t r = vcombine_u16(vqshrun_n_s32(vmlal_n_s16(yl, vl, 409), 8), vqshrun_n_s32(vmlal_n_s16(yh, vh, 409), 8));
+        uint16x8_t g = vcombine_u16(vqshrun_n_s32(vmlsl_n_s16(vmlsl_n_s16(yl, ul, 100), vl, 208), 8), vqshrun_n_s32(vmlsl_n_s16(vmlsl_n_s16(yh, uh, 100), vh, 208), 8));
+        uint16x8_t b = vcombine_u16(vqshrun_n_s32(vmlal_n_s16(yl, ul, 516), 8), vqshrun_n_s32(vmlal_n_s16(yh, uh, 516), 8));
+        rgba.val[0] = vqmovn_u16(r); rgba.val[1] = vqmovn_u16(g);
+        rgba.val[2] = vqmovn_u16(b); rgba.val[3] = ap ? vld1_u8(ap + x) : vdup_n_u8(255);
+        vst4_u8(out + 4 * x, rgba);
+    }
+#elif defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128(), bias = _mm_set1_epi32(128);
+    const __m128i cy = _mm_set1_epi16(16), cuv = _mm_set1_epi16(128);
+    const __m128i kr = _mm_set1_epi32((409 << 16) | 298);
+    const __m128i kg = _mm_set1_epi32(((uint32_t)(uint16_t)-208 << 16) | (uint16_t)-100);
+    const __m128i kb = _mm_set1_epi32((516 << 16) | 298);
+    const __m128i ky = _mm_set1_epi32(298);
+    for (; x + 8 <= width; x += 8) {
+        uint32_t uc, vc;
+        memcpy(&uc, up + x / 2, sizeof uc); memcpy(&vc, vp + x / 2, sizeof vc);
+        __m128i c = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(const void *)(yp + x)), zero), cy);
+        __m128i u8 = _mm_cvtsi32_si128((int)uc), v8 = _mm_cvtsi32_si128((int)vc);
+        __m128i u = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi8(u8, u8), zero), cuv);
+        __m128i v = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi8(v8, v8), zero), cuv);
+        __m128i rl = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(c, v), kr), bias);
+        __m128i rh = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(c, v), kr), bias);
+        __m128i bl = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(c, u), kb), bias);
+        __m128i bh = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(c, u), kb), bias);
+        __m128i gl = _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(c, zero), ky), _mm_madd_epi16(_mm_unpacklo_epi16(u, v), kg)), bias);
+        __m128i gh = _mm_add_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(c, zero), ky), _mm_madd_epi16(_mm_unpackhi_epi16(u, v), kg)), bias);
+        __m128i r = _mm_packus_epi16(_mm_packs_epi32(_mm_srai_epi32(rl, 8), _mm_srai_epi32(rh, 8)), zero);
+        __m128i g = _mm_packus_epi16(_mm_packs_epi32(_mm_srai_epi32(gl, 8), _mm_srai_epi32(gh, 8)), zero);
+        __m128i b = _mm_packus_epi16(_mm_packs_epi32(_mm_srai_epi32(bl, 8), _mm_srai_epi32(bh, 8)), zero);
+        __m128i a = ap ? _mm_loadl_epi64((const __m128i *)(const void *)(ap + x)) : _mm_set1_epi8((char)255);
+        __m128i rg = _mm_unpacklo_epi8(r, g), ba = _mm_unpacklo_epi8(b, a);
+        _mm_storeu_si128((__m128i *)(void *)(out + 4 * x), _mm_unpacklo_epi16(rg, ba));
+        _mm_storeu_si128((__m128i *)(void *)(out + 4 * x + 16), _mm_unpackhi_epi16(rg, ba));
+    }
+#endif
+    for (; x < width; ++x) {
+        int c = yp[x] - 16, u = up[x / 2] - 128, v = vp[x / 2] - 128;
+        out[4*x] = clamp((298*c + 409*v + 128) >> 8);
+        out[4*x+1] = clamp((298*c - 100*u - 208*v + 128) >> 8);
+        out[4*x+2] = clamp((298*c + 516*u + 128) >> 8);
+        out[4*x+3] = ap ? ap[x] : 255;
+    }
+}
+
 bool tod_bink_video_dec_frame(Decoder *d, const uint8_t *video_data, size_t video_len,
                               uint8_t *out_rgba, size_t rgba_cap)
 {
@@ -687,15 +757,10 @@ bool tod_bink_video_dec_frame(Decoder *d, const uint8_t *video_data, size_t vide
     d->has_prev = true;
     const uint8_t *a_plane = d->prev[3];
     for (unsigned y = 0; y < d->height; ++y) {
-        for (unsigned x = 0; x < d->width; ++x) {
-            unsigned uv = (y / 2) * (d->pw / 2) + x / 2;
-            int c = d->prev[0][y * d->pw + x] - 16;
-            int u = d->prev[1][uv] - 128, v = d->prev[2][uv] - 128;
-            *out_rgba++ = clamp((298*c + 409*v + 128) >> 8);
-            *out_rgba++ = clamp((298*c - 100*u - 208*v + 128) >> 8);
-            *out_rgba++ = clamp((298*c + 516*u + 128) >> 8);
-            *out_rgba++ = d->has_alpha ? a_plane[y * d->pw + x] : 255;
-        }
+        unsigned uv = (y / 2) * (d->pw / 2);
+        yuv_row(d->prev[0] + y * d->pw, d->prev[1] + uv, d->prev[2] + uv,
+                d->has_alpha ? a_plane + y * d->pw : NULL, d->width, out_rgba);
+        out_rgba += 4 * d->width;
     }
     return true;
 }

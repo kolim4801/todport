@@ -22,7 +22,9 @@ typedef enum tod_spell_id {
     TOD_SPELL_EARTH_BALL, TOD_SPELL_EARTH_WALL, TOD_SPELL_EARTH_GUARDIAN,
     TOD_SPELL_LIGHTNING, TOD_SPELL_LIGHTNING_CHAIN,
     TOD_SPELL_HEAL, TOD_SPELL_KI_SHIELD, TOD_SPELL_REFLECTION, TOD_SPELL_TERROR,
-    TOD_SPELL_COUNT = 16
+    TOD_SPELL_FIRE_SPIRAL = 16, TOD_SPELL_WATER_WAVE, TOD_SPELL_EARTH_SPEAR,
+    TOD_SPELL_LIGHTNING_WAVE, TOD_SPELL_LEECH_HEALTH, TOD_SPELL_LEECH_KI,
+    TOD_SPELL_DOUBLE_SPEED, TOD_SPELL_BOOST_ARMOR, TOD_SPELL_COUNT = 24
 } tod_spell_id;
 
 typedef enum tod_spell_kind {
@@ -46,6 +48,8 @@ typedef struct tod_spell_catalog {
 } tod_spell_catalog;
 
 typedef struct tod_status_effects {
+    uint16_t poison_ticks;
+    int32_t poison_dmg;
     uint16_t burn_ticks;
     int32_t burn_dmg;
     uint16_t freeze_ticks, shock_ticks, terror_ticks;
@@ -56,6 +60,7 @@ typedef struct tod_status_effects {
     uint16_t haste_ticks;
     int8_t resist[TOD_ELEM_COUNT];
     uint8_t burn_owner; /* Party slot credited for burn damage. */
+    uint8_t poison_owner; /* Party slot credited for poison damage. */
 } tod_status_effects;
 
 void tod_spells_init_defaults(tod_spell_catalog *cat);

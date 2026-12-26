@@ -47,12 +47,15 @@
 
 typedef struct {
   int width, height, fullscreen, coop_players;
+  int pause_unfocused;
+  bool fullscreen_exclusive;
   int audio_master, audio_music, audio_sfx, audio_reverb;
   bool audio_mute, no_audio;
   tod_display_mode display;
   tod_prompts_mode prompts_mode;
   int scale;
-  bool vsync, bloom, enhanced;
+  int fps_cap;
+  bool vsync, bloom, enhanced, auto_loot;
   tod_difficulty difficulty;
   const char *patch3, *mod_dir, *start_level, *profile_dir;
   bool endgame, hardcore, skip_title;
@@ -90,6 +93,7 @@ static void usage(const char *argv0)
          "  --classic        start with Classic (2001) graphics\n"
          "  --scale N        playable window scale, clamped to 1..8 (default 1)\n"
          "  --no-vsync       disable vsync for accelerated rendering\n"
+         "  --fps-cap N      cap playable frame rate at 0..360 (0 = automatic)\n"
          "  --no-bloom       disable bloom (Ctrl+F11 toggles it)\n"
          "  --mute           mute audio\n"
          "  --no-audio       do not open an audio device\n"
@@ -119,11 +123,16 @@ static void apply_settings(const tod_settings *s, launch_opts *opts, uint32_t *t
   opts->height = (int)v;
   v = tod_settings_get_long(s, "video.fullscreen", 0);
   opts->fullscreen = (v != 0);
+  opts->fullscreen_exclusive = strcmp(tod_settings_get(s, "video.fullscreen_mode", "desktop"), "exclusive") == 0;
+  opts->pause_unfocused = tod_settings_get_long(s, "window.pause_unfocused", 1) != 0;
   if (tod_display_mode_parse(tod_settings_get(s, "video.display", NULL), &display))
     opts->display = display;
   v = tod_settings_get_long(s, "video.scale", opts->scale);
   opts->scale = v < 1 ? 1 : (v > 8 ? 8 : (int)v);
   opts->vsync = tod_settings_get_long(s, "video.vsync", 1) != 0;
+  v = tod_settings_get_long(s, "video.fps_cap", 0);
+  opts->fps_cap = v < 0 ? 0 : v > 360 ? 360 : (int)v;
+  opts->auto_loot = tod_settings_get_long(s, "game.auto_loot", 1) != 0;
   opts->bloom = tod_settings_get_long(s, "video.bloom", 1) != 0;
   opts->enhanced = tod_settings_get_long(s, "video.enhanced", 1) != 0;
   v = tod_settings_get_long(s, "audio.master", 80);
@@ -551,9 +560,11 @@ static int play_init(play_session *p, const char *gamedir, const launch_opts *op
   }
   if (opts->coop_players > 1)
     tod_game_set_coop_players(p->g, (uint8_t)opts->coop_players);
-  if (tod_window_init(&p->win, w * opts->scale, h * opts->scale, opts->fullscreen) ||
-      tod_presenter_init(&p->pres, &p->win, driver))
+  if (tod_window_init(&p->win, w * opts->scale, h * opts->scale, opts->fullscreen))
     return -1;
+  tod_window_set_fullscreen_mode(&p->win, opts->fullscreen_exclusive);
+  if (opts->fullscreen) tod_window_set_fullscreen(&p->win, true);
+  if (tod_presenter_init(&p->pres, &p->win, driver)) return -1;
   tod_presenter_set_canvas(&p->pres, w, h);
   tod_presenter_set_display(&p->pres, opts->display);
   tod_presenter_set_bloom(&p->pres, opts->enhanced ? opts->bloom : false);
@@ -609,6 +620,83 @@ static int save_game(tod_game *g, const char *path, bool load)
   if (rc)
     tod_log(TOD_LOG_ERROR, "%s failed: %s", load ? "load" : "save", path);
   return rc;
+}
+
+typedef struct {
+  SDL_Thread *thread;
+  SDL_mutex *lock;
+  SDL_cond *cond;
+  bool stop, has_pending, writing;
+  char path[4096];
+  uint8_t *buf;
+  size_t len;
+} async_saver;
+
+static int async_saver_worker(void *arg)
+{
+  async_saver *s = arg;
+  SDL_LockMutex(s->lock);
+  for (;;) {
+    while (!s->has_pending && !s->stop) SDL_CondWait(s->cond, s->lock);
+    if (s->stop) break;
+    char path[sizeof s->path];
+    memcpy(path, s->path, sizeof path);
+    uint8_t *buf = s->buf;
+    size_t len = s->len;
+    s->buf = NULL; s->has_pending = false; s->writing = true;
+    SDL_UnlockMutex(s->lock);
+    if (tod_platform_write_atomic(path, buf, len) != 0)
+      tod_log(TOD_LOG_ERROR, "autosave failed: %s", path);
+    free(buf);
+    SDL_LockMutex(s->lock);
+    s->writing = false;
+    SDL_CondBroadcast(s->cond);
+  }
+  SDL_UnlockMutex(s->lock);
+  return 0;
+}
+
+static bool async_saver_init(async_saver *s)
+{
+  s->lock = SDL_CreateMutex();
+  s->cond = SDL_CreateCond();
+  if (s->lock && s->cond) s->thread = SDL_CreateThread(async_saver_worker, "autosave", s);
+  if (s->thread) return true;
+  if (s->cond) SDL_DestroyCond(s->cond);
+  if (s->lock) SDL_DestroyMutex(s->lock);
+  memset(s, 0, sizeof *s);
+  return false;
+}
+
+static void async_saver_enqueue(async_saver *s, const char *path, uint8_t *buf, size_t len)
+{
+  SDL_LockMutex(s->lock);
+  free(s->buf);
+  snprintf(s->path, sizeof s->path, "%s", path);
+  s->buf = buf; s->len = len; s->has_pending = true;
+  SDL_CondSignal(s->cond);
+  SDL_UnlockMutex(s->lock);
+}
+
+static void async_saver_flush(async_saver *s)
+{
+  if (!s->thread) return;
+  SDL_LockMutex(s->lock);
+  while (s->has_pending || s->writing) SDL_CondWait(s->cond, s->lock);
+  SDL_UnlockMutex(s->lock);
+}
+
+static void async_saver_shutdown(async_saver *s)
+{
+  if (!s->thread) return;
+  async_saver_flush(s);
+  SDL_LockMutex(s->lock);
+  s->stop = true;
+  SDL_CondSignal(s->cond);
+  SDL_UnlockMutex(s->lock);
+  SDL_WaitThread(s->thread, NULL);
+  SDL_DestroyCond(s->cond);
+  SDL_DestroyMutex(s->lock);
 }
 
 static int save_checkpoint(play_session *p, const char *quick, bool *quick_saved)
@@ -1017,6 +1105,7 @@ static void refresh_options_state(play_session *p, const launch_opts *opts, cons
   state->muted = opts->audio_mute;
   state->reverb_mode = opts->audio_reverb;
   state->prompts_mode = opts->prompts_mode;
+  state->auto_loot = opts->auto_loot;
   state->hardcore_locked = options_slots_locked(p->g);
   for (int i = 0; i < TOD_WV_SAVE_SLOTS; ++i) {
     char path[4096];
@@ -1028,10 +1117,22 @@ static void refresh_options_state(play_session *p, const launch_opts *opts, cons
 #else
                      S_ISREG(st.st_mode);
 #endif
-    if (slot->occupied)
-      snprintf(slot->summary, sizeof slot->summary, "Saved (%llu KiB)",
-               (unsigned long long)st.st_size / 1024);
-    else
+    if (slot->occupied) {
+      uint8_t *sbuf = NULL; size_t slen = 0;
+      char level[64]; int hero_level; uint64_t gold;
+      if (tod_platform_read_file(path, 8u * 1024u * 1024u, &sbuf, &slen) == 0 &&
+          tod_game_save_peek_summary(sbuf, slen, level, sizeof level, &hero_level, &gold) == 0) {
+        char *base = level;
+        for (char *q = level; *q; ++q) if (*q == '/' || *q == '\\') base = q + 1;
+        char *ext = strrchr(base, '.');
+        if (ext && strcmp(ext, ".lvl") == 0) *ext = '\0';
+        snprintf(slot->summary, sizeof slot->summary, "Lv%d %.18s (%lluK)", hero_level, base,
+                 (unsigned long long)(gold / 1000));
+      } else {
+        snprintf(slot->summary, sizeof slot->summary, "Saved (%llu KiB)", (unsigned long long)st.st_size / 1024);
+      }
+      free(sbuf);
+    } else
       snprintf(slot->summary, sizeof slot->summary, "Empty");
   }
 }
@@ -1099,6 +1200,12 @@ static void adjust_option(play_session *p, launch_opts *opts, const char *settin
     section = "ui";
     key = "prompts";
     value = prompts[opts->prompts_mode];
+    break;
+  case TOD_OPT_AUTOLOOT:
+    opts->auto_loot = !opts->auto_loot;
+    section = "game";
+    key = "auto_loot";
+    value = opts->auto_loot ? "1" : "0";
     break;
   default:
     return;
@@ -1237,9 +1344,15 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                         const tod_settings *settings, tod_tickclock *tc)
 {
   play_session p = {0};
+  async_saver saver = {0};
+  bool focus_muted = false;
   tod_input input;
   uint8_t prev_keys[TOD_KEY_COUNT] = {0};
   uint32_t prev_mouse = 0;
+  bool lmb_world_held = false;
+  int32_t lmb_last_x = 0, lmb_last_y = 0, cast_buf_wx = 0, cast_buf_wy = 0;
+  uint32_t lmb_steer_cd = 0;
+  uint8_t atk_buf_ticks = 0, cast_buf_ticks = 0;
   bool prev_lalt = false, prev_hc_dead = false;
   tod_bink_player *movie = NULL;
   tod_bink_audio_job *movie_audio_job = NULL;
@@ -1260,6 +1373,8 @@ static int run_playable(const char *gamedir, launch_opts *opts,
   if (play_init(&p, gamedir, opts, seed, rdrv, resuming_save) ||
       (load_path && save_game(p.g, load_path, true)))
     goto done;
+  if (!async_saver_init(&saver))
+    tod_log(TOD_LOG_WARN, "autosave thread unavailable; using synchronous saves");
   tod_game *g = p.g;
   tod_ai_attach(g);
   if (tod_audio_init(&p.audio, p.vfs, !opts->no_audio) != 0)
@@ -1295,6 +1410,8 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                                   c->w >= 800 && c->h >= 600));
   uint64_t last = tod_now_ns();
   while (!tod_window_pump_events()) {
+    uint64_t frame_start = tod_now_ns();
+    tod_audio_poll(&p.audio);
     if (p.pres.w != c->w || p.pres.h != c->h) {
       tod_canvas resized;
       if (tod_canvas_init(&resized, p.pres.w, p.pres.h))
@@ -1307,17 +1424,34 @@ static int run_playable(const char *gamedir, launch_opts *opts,
     }
     tod_input_set_viewport(&input, c->w, c->h);
     tod_input_pump(&input);
+    if (input.pad_event) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "Controller %s: %s", input.pad_event > 0 ? "connected" : "disconnected", input.pad_event_name);
+      tod_game_push_msg(g, msg);
+      input.pad_event = 0;
+    }
+    bool focus_pause = opts->pause_unfocused && !input.focused;
+    if (focus_pause != focus_muted) {
+      tod_audio_set_volumes(&p.audio, opts->audio_master, opts->audio_music,
+                            opts->audio_sfx, focus_pause ? true : opts->audio_mute);
+      focus_muted = focus_pause;
+    }
+    const tod_cmd *live_mouse = tod_input_cmd(&input, TOD_SEAT_MKB);
+    wv->mouse_x = (int)live_mouse->pointer_x;
+    wv->mouse_y = (int)live_mouse->pointer_y;
+    wv->alt_held = input.key_held[TOD_KEY_LALT] || input.key_held[TOD_KEY_RALT];
     uint64_t now = tod_now_ns();
-    uint32_t due = tod_tickclock_advance(tc, now - last);
+    uint32_t due = focus_pause ? 0 : tod_tickclock_advance(tc, now - last);
+    if (focus_pause && wv->playing_movie && !movie_audio_loading && movie_start_ns && now > last) movie_start_ns += (now - last);
     last = now;
     bool screenshot = false;
     for (uint32_t t = 0; t < due; ++t) {
+      int32_t wheel = tod_input_take_wheel(&input);
       bool ui_toggled = false;
       tod_game_cmd cmd = idle;
+      cmd.auto_loot_mode = opts->auto_loot ? TOD_AUTOLOOT_CONSUMABLES : TOD_AUTOLOOT_OFF;
       const tod_cmd *mouse = tod_input_cmd(&input, TOD_SEAT_MKB);
       int mx = (int)mouse->pointer_x, my = (int)mouse->pointer_y;
-      wv->mouse_x = mx;
-      wv->mouse_y = my;
       uint32_t clicks = input.mouse_pressed | (mouse->pointer_buttons & ~prev_mouse);
 #define EDGE(k) (input.key_pressed[TOD_KEY_##k] || (input.key_held[TOD_KEY_##k] && !prev_keys[TOD_KEY_##k]))
 #define ACTION(a) (UINT32_C(1) << TOD_ACT_##a)
@@ -1388,7 +1522,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         uint64_t elapsed_ms = (tod_now_ns() - movie_start_ns) / 1000000ULL;
         uint64_t target_frame = elapsed_ms > UINT64_MAX / movie_fps_num ? UINT64_MAX :
             elapsed_ms * movie_fps_num / ((uint64_t)movie_fps_den * 1000ULL);
-        for (int advanced = 0; !finish_movie && !movie_audio_loading && advanced < 4 &&
+        for (int advanced = 0; !finish_movie && !movie_audio_loading && advanced < 6 &&
              wv->movie_frame <= target_frame; ++advanced) {
           if (wv->movie_frame >= wv->movie_total_frames ||
               (movie_decoder && !tod_bink_player_next_rgba(movie, movie_pixels,
@@ -1412,10 +1546,24 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         goto finish_input;
       }
       if (wv->show_title && !wv->show_options) {
-        int count = wv->title_view == 0 ? 6 : wv->title_view == 1 ? 3 : (int)wv->movie_count + 1;
+        if (wv->title_view == 3) {
+          const Uint8 *keys = SDL_GetKeyboardState(NULL);
+          float credits_end = (float)c->h + (float)(wv->credits_lines ? wv->credits_lines : 1) * (wv->font.glyph_h + 6);
+          wv->credits_scroll -= (float)wheel * 28.0f;
+          wv->credits_scroll += 0.8f;
+          wv->credits_scroll += (keys[SDL_SCANCODE_DOWN] - keys[SDL_SCANCODE_UP]) * 3.0f;
+          wv->credits_scroll += (keys[SDL_SCANCODE_PAGEDOWN] - keys[SDL_SCANCODE_PAGEUP]) * 12.0f;
+          if (wv->credits_scroll < 0.0f) wv->credits_scroll = 0.0f;
+          if (wv->credits_scroll > credits_end) wv->credits_scroll = credits_end;
+          if (escape || EDGE(RETURN) || EDGE(SPACE) || clicks || (pad_pressed & (ACTION(MENU_CONFIRM) | ACTION(MENU_CANCEL)))) {
+            wv->title_view = 0; wv->title_cursor = 5;
+          }
+          options_tick = true; goto finish_input;
+        }
+        int count = wv->title_view == 0 ? 7 : wv->title_view == 1 ? 3 : (int)wv->movie_count + 1;
         int move = (EDGE(DOWN) || (pad_pressed & ACTION(MENU_DOWN))) -
                    (EDGE(UP) || (pad_pressed & ACTION(MENU_UP)));
-        wv->title_cursor = (int8_t)((wv->title_cursor + move + count) % count);
+        wv->title_cursor = (int8_t)(((wv->title_cursor + move - wheel % count) % count + count) % count);
         int hit = tod_world_view_title_hit(wv, c->w, c->h, mx, my);
         if (hit >= 0 && clicks) wv->title_cursor = (int8_t)hit;
         bool confirm = EDGE(RETURN) || (pad_pressed & ACTION(MENU_CONFIRM)) || (hit >= 0 && clicks);
@@ -1427,6 +1575,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           if (wv->title_view == 0) {
             if (row == 0 || row == 3) { wv->title_view = row == 0 ? 1 : 2; wv->title_cursor = 0; wv->movie_title[0] = '\0'; }
             else if (row == 1) {
+              async_saver_flush(&saver);
               if (autosave && reload_checkpoint(&p, autosave) == 0) {
                 leave_title(&p, wv, g, c, opts);
               } else snprintf(wv->movie_title, sizeof wv->movie_title, "Autosave unavailable");
@@ -1439,6 +1588,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                 leave_title(&p, wv, g, c, opts);
               }
             } else if (row == 4) { wv->show_options = true; refresh_options_state(&p, opts, quick); }
+            else if (row == 5) tod_world_view_open_credits(wv);
             else { rc = 0; goto done; }
           } else if (wv->title_view == 1) {
             if (row == 0) wv->selected_diff = (wv->selected_diff + 1) % 4;
@@ -1467,7 +1617,8 @@ static int run_playable(const char *gamedir, launch_opts *opts,
             } else {
               size_t pixels = (size_t)wv->movie_w * wv->movie_h;
               if (pixels <= (64u * 1024u * 1024u) / 4u) movie_pixels = malloc(pixels * 4u);
-              if (!movie_pixels) {
+              if (!movie_pixels || !tod_bink_player_next_rgba(movie, movie_pixels, pixels * 4u, NULL, NULL)) {
+                free(movie_pixels); movie_pixels = NULL;
                 tod_bink_player_close(movie); movie = NULL;
                 snprintf(wv->movie_title, sizeof wv->movie_title, "Cinematic allocation failed");
               } else {
@@ -1485,7 +1636,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                 } else {
                   snprintf(wv->movie_title, sizeof wv->movie_title, "%.63s", movie_name);
                 }
-                wv->movie_frame = 0; wv->movie_rgba = NULL; wv->playing_movie = true;
+                wv->movie_frame = 1; wv->movie_rgba = movie_pixels; wv->playing_movie = true;
                 if (!movie_audio_loading) movie_start_ns = tod_now_ns();
               }
             }
@@ -1522,7 +1673,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           } else {
             int move = (EDGE(DOWN) || (pad_pressed & ACTION(MENU_DOWN))) -
                        (EDGE(UP) || (pad_pressed & ACTION(MENU_UP)));
-            row = (row + move + TOD_OPT_ROW_COUNT) % TOD_OPT_ROW_COUNT;
+            row = ((row + move - wheel % TOD_OPT_ROW_COUNT) % TOD_OPT_ROW_COUNT + TOD_OPT_ROW_COUNT) % TOD_OPT_ROW_COUNT;
             if (row < TOD_OPT_SLOT_BASE) {
               if (dec) hit = TOD_WV_MOD_OPT_DEC;
               else if (inc || confirm) hit = TOD_WV_MOD_OPT_INC;
@@ -1548,6 +1699,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                 tod_game_push_msg(g, "Save path too long");
               } else if (hit == TOD_WV_MOD_OPT_SAVE) {
                 bool slot_saved = false;
+                async_saver_flush(&saver);
                 if (save_checkpoint(&p, slot_path, &slot_saved) == -2)
                   goto done;
                 if (slot_saved) {
@@ -1571,6 +1723,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         }
       } else {
         if (EDGE(F5) && !g->hardcore_dead) {
+          async_saver_flush(&saver);
           int saved = save_checkpoint(&p, quick, &quick_saved);
           if (saved == -2)
             goto done;
@@ -1581,6 +1734,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           reload_path = quick;
       }
       if (reload_path) {
+        async_saver_flush(&saver);
         int loaded = reload_checkpoint(&p, reload_path);
         if (loaded == -2)
           goto done;
@@ -1623,7 +1777,13 @@ static int run_playable(const char *gamedir, launch_opts *opts,
       if (EDGE(B)) { ui_toggled = true; toggle_service(wv, &p.audio, g, 2); }
       if (EDGE(N)) { ui_toggled = true; toggle_service(wv, &p.audio, g, 3); }
       if (EDGE(Y)) { ui_toggled = true; toggle_service(wv, &p.audio, g, 1); }
-      if (EDGE(M)) { ui_toggled = true; wv->show_map = !wv->show_map; }
+      if (EDGE(M)) {
+        if (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]) {
+          static const char *const messages[] = {"Automap Opacity: 100%", "Automap Opacity: 75%", "Automap Opacity: 45%"};
+          wv->automap_opacity = (uint8_t)((wv->automap_opacity + 1u) % 3u);
+          tod_game_push_msg(g, messages[wv->automap_opacity]);
+        } else { ui_toggled = true; wv->show_map = !wv->show_map; }
+      }
       if (EDGE(Q)) { ui_toggled = true; toggle_modal(wv, &wv->show_quests); }
       if (modal) {
         ui_toggled = true;
@@ -1789,7 +1949,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
       if (ui_toggled || hud_consumed || modal_consumed)
         tod_audio_play_ui_click(&p.audio, mhit == TOD_WV_MOD_ROW);
       if (wv->show_tactics) {
-        int idx = (wv->tactics_cursor + EDGE(DOWN) - EDGE(UP) + 8) % 8;
+        int idx = ((wv->tactics_cursor + EDGE(DOWN) - EDGE(UP) - wheel % 8) % 8 + 8) % 8;
         if (mhit == TOD_WV_MOD_ROW && mod_row >= 0 && mod_row < 8) idx = mod_row;
         wv->tactics_cursor = (int8_t)idx;
         if (EDGE(RETURN) || mhit == TOD_WV_MOD_ROW) {
@@ -1797,8 +1957,8 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           else cmd.set_formation = (uint8_t)(idx - 4 + 1);
         }
       } else if (wv->show_service) {
-        int rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 6 : 5;
-        int row = (wv->service_cursor + EDGE(DOWN) - EDGE(UP) + rows) % rows;
+        int rows = wv->show_service == 1 ? 11 : wv->show_service == 2 ? 7 : 7;
+        int row = ((wv->service_cursor + EDGE(DOWN) - EDGE(UP) - wheel % rows) % rows + rows) % rows;
         if (mhit == TOD_WV_MOD_ROW && mod_row >= 0 && mod_row < rows) row = mod_row;
         wv->service_cursor = (int8_t)row;
         if (EDGE(RETURN) || mhit == TOD_WV_MOD_ROW) {
@@ -1808,7 +1968,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
             else { wv->show_service = 0; wv->show_portals = true; }
           } else if (wv->show_service == 2) {
             if (row < 4) cmd.service_op = (uint8_t)(TOD_SVC_SMITH_REPAIR_ALL + row);
-            else if (row == 4) {
+            else if (row == 4 || row == 5) {
               int gear = -1, component = -1;
               for (int i = 0; i < TOD_GAME_INV_MAX; ++i) {
                 const tod_game_item *item = &g->inv[i];
@@ -1816,12 +1976,14 @@ static int run_playable(const char *gamedir, launch_opts *opts,
                 if (gear < 0 && (item->kind == TOD_LOOT_SWORD || item->kind == TOD_LOOT_BOW || item->kind == TOD_LOOT_ARMOR)) gear = i;
                 if (component < 0 && item->kind == TOD_LOOT_COMPONENT) component = i;
               }
-              if (gear >= 0 && component >= 0) { cmd.service_op = TOD_SVC_SMITH_CUSTOMIZE; cmd.service_arg0 = (uint8_t)gear; cmd.service_arg1 = (uint8_t)component; }
+              if (gear >= 0 && component >= 0) { cmd.service_op = row == 4 ? TOD_SVC_SMITH_CUSTOMIZE : TOD_SVC_SMITH_SOCKET; cmd.service_arg0 = (uint8_t)gear; cmd.service_arg1 = (uint8_t)component; }
             } else {
               for (int i = 0; i < TOD_GAME_INV_MAX; ++i)
                 if (g->inv[i].occupied && g->inv[i].equipped_by < 0) { cmd.service_op = TOD_SVC_SMITH_SELL; cmd.service_arg0 = (uint8_t)i; break; }
             }
           } else if (row < 4) cmd.service_op = (uint8_t)(TOD_SVC_PRIEST_HEAL_PARTY + row);
+          else if (row == 4) cmd.service_op = TOD_SVC_PRIEST_BUY_ANTIDOTE;
+          else if (row == 5) cmd.service_op = TOD_SVC_PRIEST_BUY_RESTORATIVE;
           else {
             for (int i = 0; i < TOD_GAME_ROSTER_MAX; ++i) {
               const tod_game_hero *h = i < TOD_GAME_PARTY ? &g->party[i] : &g->reserves[i - TOD_GAME_PARTY];
@@ -1831,7 +1993,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         }
       } else if (wv->show_spells) {
         int step = EDGE(DOWN) - EDGE(UP) + (TOD_SPELL_COUNT / 2) * (EDGE(RIGHT) - EDGE(LEFT));
-        int idx = (wv->spell_cursor + step + TOD_SPELL_COUNT) % TOD_SPELL_COUNT;
+        int idx = ((wv->spell_cursor + step - wheel % TOD_SPELL_COUNT) % TOD_SPELL_COUNT + TOD_SPELL_COUNT) % TOD_SPELL_COUNT;
         if ((mhit == TOD_WV_MOD_ROW || mhit == TOD_WV_MOD_OPT_INC) && mod_row >= 0 && mod_row < TOD_SPELL_COUNT) idx = mod_row;
         wv->spell_cursor = (int8_t)idx;
         if (EDGE(U) || mhit == TOD_WV_MOD_OPT_INC) cmd.upgrade_spell_id = (uint8_t)(idx + 1);
@@ -1844,8 +2006,13 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         int step = orig_inv
                    ? (EDGE(RIGHT) - EDGE(LEFT)) + 10 * (EDGE(DOWN) - EDGE(UP))
                    : (EDGE(DOWN) - EDGE(UP)) + (TOD_GAME_INV_MAX / 2) * (EDGE(RIGHT) - EDGE(LEFT));
-        inv_slot = ((inv_slot + step) % TOD_GAME_INV_MAX + TOD_GAME_INV_MAX) % TOD_GAME_INV_MAX;
+        inv_slot = ((inv_slot + step - wheel % TOD_GAME_INV_MAX) % TOD_GAME_INV_MAX + TOD_GAME_INV_MAX) % TOD_GAME_INV_MAX;
         int slot = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
+        if ((clicks & 4u) && !left) {
+          int right_row = -1;
+          if (tod_world_view_modal_hit(wv, g, c->w, c->h, mx, my, &right_row) == TOD_WV_MOD_ROW)
+            slot = right_row;
+        }
         if (slot == 30) {
           if (g->health_potions > 0) cmd.use_hp_potion = true;
           slot = -1;
@@ -1859,7 +2026,23 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         }
         wv->inv_cursor = (int8_t)inv_slot;
         if (EDGE(G) && !g->hardcore_dead) cmd.inv_to_stash_idx = (int8_t)(inv_slot + 1);
-        if (slot >= 0 || interact) {
+        bool shift_click = slot >= 0 && left &&
+                           (input.key_held[TOD_KEY_LSHIFT] || input.key_held[TOD_KEY_RSHIFT]);
+        bool handled = false;
+        if (shift_click && g->inv[inv_slot].occupied && !g->hardcore_dead) {
+          const tod_game_item *item = &g->inv[inv_slot];
+          if (p.has_profile && p.profile_dir && item->equipped_by < 0) {
+            cmd.inv_to_stash_idx = (int8_t)(inv_slot + 1);
+            tod_game_push_msg(g, "Sending item to Shared Vault");
+            handled = true;
+          } else if (tod_services_can_access(g, TOD_SVC_SMITH_REPAIR_ALL) && item->equipped_by < 0) {
+            cmd.service_op = TOD_SVC_SMITH_SELL;
+            cmd.service_arg0 = (uint8_t)inv_slot;
+            tod_game_push_msg(g, "Sold item at blacksmith");
+            handled = true;
+          }
+        }
+        if (!handled && (slot >= 0 || interact)) {
           if (g->inv[inv_slot].occupied && g->inv[inv_slot].kind == TOD_LOOT_WAYSTONE) {
             if (tod_game_activate_waystone(g, inv_slot) == 0)
               close_modals(wv);
@@ -1873,6 +2056,8 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           size_t max_page = g->gate_count > 0 ? (g->gate_count - 1u) / 5u : 0u;
           if (max_page > 3u) max_page = 3u;
           if (wv->portal_page > max_page) wv->portal_page = (uint8_t)max_page;
+          if (wheel > 0) wv->portal_page = (uint8_t)(wheel >= wv->portal_page ? 0 : wv->portal_page - wheel);
+          if (wheel < 0) { int64_t page = (int64_t)wv->portal_page - wheel; wv->portal_page = (uint8_t)(page > (int64_t)max_page ? (int64_t)max_page : page); }
           if (EDGE(LEFT) && wv->portal_page > 0) --wv->portal_page;
           if (EDGE(RIGHT) && wv->portal_page < max_page) ++wv->portal_page;
         } else {
@@ -1887,7 +2072,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
       } else if (wv->show_stash) {
         int rows = TOD_ENDGAME_STASH_MAX / 2;
         int step = EDGE(DOWN) - EDGE(UP) + rows * (EDGE(RIGHT) - EDGE(LEFT));
-        stash_slot = (stash_slot + step + TOD_ENDGAME_STASH_MAX) % TOD_ENDGAME_STASH_MAX;
+        stash_slot = ((stash_slot + step - wheel % TOD_ENDGAME_STASH_MAX) % TOD_ENDGAME_STASH_MAX + TOD_ENDGAME_STASH_MAX) % TOD_ENDGAME_STASH_MAX;
         int slot = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
         if (slot >= 0) stash_slot = slot;
         wv->stash_cursor = (int8_t)stash_slot;
@@ -1897,6 +2082,9 @@ static int run_playable(const char *gamedir, launch_opts *opts,
         int row = (mhit == TOD_WV_MOD_ROW) ? mod_row : -1;
         if (row >= 0) cmd.cube_recipe = (int8_t)(row + 1);
       } else if (!any_modal) {
+        if (EDGE(F2)) { cmd.set_stance = TOD_STANCE_AGGRESSIVE + 1; tod_game_push_msg(g, "Tactics: Aggressive"); }
+        if (EDGE(F3)) { cmd.set_stance = TOD_STANCE_DEFENSIVE + 1; tod_game_push_msg(g, "Tactics: Defensive"); }
+        if (EDGE(F4)) { cmd.set_stance = TOD_STANCE_HOLD + 1; tod_game_push_msg(g, "Tactics: Hold Position"); }
         cmd.toggle_loot_highlight = EDGE(L) || lalt != prev_lalt;
         cmd.reset_world_pressed = EDGE(R);
         if (g->coop_players > 1) {
@@ -1907,6 +2095,7 @@ static int run_playable(const char *gamedir, launch_opts *opts,
             const tod_cmd *pad = tod_input_cmd(&input, seat);
             float dx = pad ? pad->move_x : 0, dy = pad ? pad->move_y : 0;
             bool attack = pad && (pad->pressed & ACTION(GAME_PRIMARY));
+            interact |= pad && (pad->pressed & ACTION(GAME_SECONDARY));
             if (seat == 1) {
               dx += !!input.key_held[TOD_KEY_RIGHT] - !!input.key_held[TOD_KEY_LEFT];
               dy += !!input.key_held[TOD_KEY_DOWN] - !!input.key_held[TOD_KEY_UP];
@@ -1924,22 +2113,68 @@ static int run_playable(const char *gamedir, launch_opts *opts,
             dx += pad->move_x;
             dy += pad->move_y;
             cmd.attack_pressed |= (pad->pressed & ACTION(GAME_PRIMARY)) != 0;
-            interact |= (pad->pressed & ACTION(GAME_SECONDARY)) != 0;
           }
           cmd.move_dx = (int8_t)((dx > 0) - (dx < 0));
           cmd.move_dy = (int8_t)((dy > 0) - (dy < 0));
-          cmd.attack_pressed |= (EDGE(SPACE) && !dismiss_space) || (clicks & 4u) || (mouse->pressed & ACTION(GAME_SECONDARY));
+          cmd.attack_pressed |= EDGE(SPACE) && !dismiss_space;
+        }
+        for (int seat = 1; seat < TOD_SEATS; ++seat) {
+          const tod_cmd *pad = tod_input_cmd(&input, seat);
+          int hi = g->coop_players > 1 ? seat : g->active_hero;
+          if (!pad || !(pad->pressed & ACTION(GAME_PRIMARY)) ||
+              (g->coop_players > 1 && hi >= g->coop_players) ||
+              (g->coop_players <= 1 && left)) continue;
+          const tod_game_hero *ph = &g->party[hi];
+          if (g->coop_players <= 1 && ph->target_actor >= 0 &&
+              (size_t)ph->target_actor < g->actor_count &&
+              g->actors[ph->target_actor].active && g->actors[ph->target_actor].alive &&
+              g->actors[ph->target_actor].hostile) continue;
+          static const int8_t fx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+          static const int8_t fy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+          int64_t best = 140 * 140 + 1;
+          for (size_t i = 0; i < g->actor_count; ++i) {
+            const tod_game_actor *a = &g->actors[i];
+            if (!a->active || !a->alive || !a->hostile) continue;
+            int64_t x = (int64_t)px(a->x) - px(ph->x), y = (int64_t)px(a->y) - px(ph->y);
+            if (x < -140 || x > 140 || y < -140 || y > 140 || x * fx[ph->facing & 7u] + y * fy[ph->facing & 7u] <= 0) continue;
+            int64_t d = x * x + y * y;
+            if (d < best) { best = d; cmd.pad_target_valid[hi] = true; cmd.pad_target[hi] = (int32_t)i; }
+          }
         }
         cmd.interact_pressed = interact;
         cmd.pickup_pressed = EDGE(G);
         cmd.use_hp_potion |= EDGE(H);
         cmd.use_ki_potion |= EDGE(J);
-        if ((clicks & 2u) || EDGE(E)) {
-          const tod_game_hero *hero = &g->party[g->active_hero];
+        cmd.use_antidote |= EDGE(5);
+        cmd.use_restorative |= EDGE(6);
+        tod_coop_hud hud;
+        tod_coop_hud_layout(&hud, &g->coop, c->w, c->h);
+        const tod_game_hero *hero = &g->party[g->active_hero];
+        int32_t view_cam_x = wv->view_cam_valid ? wv->view_cam_x : (int32_t)g->cam_x;
+        int32_t view_cam_y = wv->view_cam_valid ? wv->view_cam_y : (int32_t)g->cam_y;
+        bool pointer_world = mx >= 0 && mx < c->w && my >= 0 && my < hud.gameplay_h &&
+            tod_world_view_hud_hit(wv, g, c->w, c->h, mx, my) == TOD_WV_HUD_NONE;
+        bool pointer_cast = pointer_world && ((clicks & 4u) ||
+                            ((mouse->pointer_buttons & 4u) && hero->spell_cd == 0));
+        if (pointer_cast || EDGE(E) ||
+            (g->coop_players <= 1 && (pad_pressed & ACTION(GAME_SECONDARY)))) {
           cmd.cast_spell = true;
-          if (clicks & 2u) {
-            cmd.cast_target_x = (int32_t)g->cam_x + mx;
-            cmd.cast_target_y = (int32_t)g->cam_y + my;
+          if (pointer_cast) {
+            cmd.cast_target_x = view_cam_x + mx;
+            cmd.cast_target_y = view_cam_y + my;
+            int64_t best = 28 * 28 + 1;
+            int32_t snap_x = cmd.cast_target_x, snap_y = cmd.cast_target_y;
+            for (size_t i = 0; i < g->actor_count; ++i) {
+              const tod_game_actor *a = &g->actors[i];
+              if (!a->active || !a->alive || !a->hostile) continue;
+              int64_t dx = (int64_t)px(a->x) - cmd.cast_target_x;
+              int64_t dy = (int64_t)px(a->y) - cmd.cast_target_y;
+              if (dx >= -28 && dx <= 28 && dy >= -28 && dy <= 28 && dx * dx + dy * dy < best) {
+                best = dx * dx + dy * dy;
+                snap_x = px(a->x); snap_y = px(a->y);
+              }
+            }
+            if (best <= 28 * 28) { cmd.cast_target_x = snap_x; cmd.cast_target_y = snap_y; }
           } else if (hero->target_actor >= 0 && hero->target_actor < TOD_GAME_MAX_ACTORS && g->actors[hero->target_actor].active && g->actors[hero->target_actor].alive) {
             cmd.cast_target_x = (int32_t)(g->actors[hero->target_actor].x / 65536);
             cmd.cast_target_y = (int32_t)(g->actors[hero->target_actor].y / 65536);
@@ -1951,16 +2186,44 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           }
         }
         if (left && !hud_consumed && !modal_consumed) {
-          tod_coop_hud hud;
-          tod_coop_hud_layout(&hud, &g->coop, c->w, c->h);
           cmd.click_world = mx >= 0 && mx < c->w && my >= 0 && my < hud.gameplay_h;
-          cmd.click_world_x = (int32_t)g->cam_x + mx;
-          cmd.click_world_y = (int32_t)g->cam_y + my;
+          cmd.click_world_x = view_cam_x + mx;
+          cmd.click_world_y = view_cam_y + my;
+          if (cmd.click_world && (mouse->pointer_buttons & 1u)) {
+            lmb_world_held = true; lmb_last_x = mx; lmb_last_y = my; lmb_steer_cd = 4;
+          }
+        } else if (lmb_world_held && (mouse->pointer_buttons & 1u) && pointer_world) {
+          if (lmb_steer_cd) --lmb_steer_cd;
+          if (!lmb_steer_cd || llabs((int64_t)mx - lmb_last_x) + llabs((int64_t)my - lmb_last_y) >= 12) {
+            cmd.click_world = true; cmd.click_world_x = view_cam_x + mx;
+            cmd.click_world_y = view_cam_y + my;
+            lmb_steer_cd = 4; lmb_last_x = mx; lmb_last_y = my;
+          }
+        }
+        if (cmd.attack_pressed && hero->attack_cd) { cmd.attack_pressed = false; atk_buf_ticks = 4; }
+        else if (cmd.attack_pressed) atk_buf_ticks = 0;
+        else if (atk_buf_ticks) {
+          if (!hero->attack_cd) { cmd.attack_pressed = true; atk_buf_ticks = 0; }
+          else --atk_buf_ticks;
+        }
+        if (cmd.cast_spell && hero->spell_cd) {
+          cmd.cast_spell = false; cast_buf_ticks = 4;
+          cast_buf_wx = cmd.cast_target_x; cast_buf_wy = cmd.cast_target_y;
+        } else if (cmd.cast_spell) cast_buf_ticks = 0;
+        else if (cast_buf_ticks) {
+          if (!hero->spell_cd) {
+            cmd.cast_spell = true; cmd.cast_target_x = cast_buf_wx; cmd.cast_target_y = cast_buf_wy;
+            cast_buf_ticks = 0;
+          } else --cast_buf_ticks;
         }
       }
 #undef ACTION
 #undef EDGE
 finish_input:
+      if (!(mouse->pointer_buttons & 1u) || modal_open(wv) || options_tick || wv->show_title || wv->playing_movie)
+        lmb_world_held = false;
+      if (modal_open(wv) || options_tick || wv->show_title || wv->playing_movie)
+        atk_buf_ticks = cast_buf_ticks = 0;
       if (wv->show_title || wv->playing_movie)
         tod_input_set_context(&input, TOD_CTX_MENU);
       else if (!modal_open(wv))
@@ -1978,6 +2241,7 @@ finish_input:
         cmd.inv_to_stash_idx = 0;
         tod_game_push_msg(g, "Shared Vault requires --profile-dir");
       } else if (req_stash && (!quick_saved || p.fresh_clan_unsaved)) {
+        async_saver_flush(&saver);
         int saved = save_checkpoint(&p, quick, &quick_saved);
         if (saved == -2) {
           rc = 1;
@@ -1995,8 +2259,19 @@ finish_input:
       if (vault_transfer)
         memcpy(prev_inv, g->inv, sizeof prev_inv);
       uint32_t transitions = g->transitions;
+      tod_world_view_float_tick(wv, g);
       tod_world_view_capture_prev(wv, g);
+      uint32_t prev_kills = g->kills;
+      int hero_idx = g->active_hero;
+      int32_t prev_hp = g->party[hero_idx].hp, prev_level = g->party[hero_idx].level;
       tod_game_tick(g, &cmd);
+      const tod_game_hero *feedback_hero = &g->party[hero_idx];
+      if (g->kills > prev_kills) tod_platform_rumble(0, 18000, 12000, 70);
+      if (feedback_hero->level > prev_level) tod_platform_rumble(0, 30000, 22000, 140);
+      if ((int64_t)feedback_hero->hp < (int64_t)prev_hp - feedback_hero->max_hp / 6)
+        tod_platform_rumble(0, 26000, 10000, 90);
+      if (g->transitions != transitions) atk_buf_ticks = cast_buf_ticks = 0;
+      tod_world_view_float_tick(wv, g);
       tod_audio_tick_ambient(&p.audio, g);
       tod_audio_consume_game_events(&p.audio, g);
       if (strcmp(p.audio_music_level, g->level_name) != 0) {
@@ -2005,6 +2280,7 @@ finish_input:
         snprintf(p.audio_music_level, sizeof p.audio_music_level, "%s", g->level_name);
       }
       if (vault_transfer && p.profile_dir && g->vault_seq != prev_vault_seq) {
+        async_saver_flush(&saver);
         if (persist_vault_transfer(&p, quick, prev_inv, prev_vseq) == -2) {
           rc = 1;
           goto done;
@@ -2033,8 +2309,16 @@ finish_input:
           autosave_pending = false;
           if (autosave_ticks == autosave_interval)
             autosave_ticks = 0;
-          if (save_checkpoint(&p, autosave, &autosave_saved) == -2)
-            goto done;
+          if (!g->endgame_enabled && !g->hardcore_enabled && autosave_saved && saver.thread && strlen(autosave) < sizeof saver.path) {
+            uint8_t *buf = NULL; size_t len = 0;
+            if (tod_game_save_encode(g, &buf, &len) == 0)
+              async_saver_enqueue(&saver, autosave, buf, len);
+            else
+              tod_game_push_msg(g, "Save failed");
+          } else {
+            async_saver_flush(&saver);
+            if (save_checkpoint(&p, autosave, &autosave_saved) == -2) goto done;
+          }
         }
       }
     }
@@ -2051,10 +2335,24 @@ finish_input:
       tod_game_push_msg(g, save_screenshot(c) ? "Screenshot saved" : "Screenshot failed");
     if (tod_presenter_present_rgba(&p.pres, c->rgba, c->w, c->h, c->stride))
       goto done;
-    if (!due) tod_sleep_ms(1);
+    if (focus_pause) tod_sleep_ms(30);
+    if (!opts->vsync || opts->fps_cap > 0 || p.pres.active == TOD_RDRV_SW) {
+      uint64_t target_ns = UINT64_C(1000000000) /
+          (unsigned)(opts->fps_cap > 0 ? opts->fps_cap : (opts->vsync ? 60 : 120));
+      uint64_t deadline = frame_start + target_ns;
+      uint64_t current;
+      while ((current = tod_now_ns()) < deadline) {
+        uint64_t remaining = deadline - current;
+        if (remaining > UINT64_C(2000000))
+          tod_sleep_ms((uint32_t)((remaining - UINT64_C(1000000)) / UINT64_C(1000000)));
+        else
+          SDL_Delay(0);
+      }
+    }
   }
   rc = 0;
 done:
+  async_saver_shutdown(&saver);
   tod_bink_audio_close(movie_audio_job);
   tod_bink_player_close(movie);
   free(movie_pixels);
@@ -2086,6 +2384,7 @@ int main(int argc, char **argv)
                       .audio_reverb = TOD_AUDIO_REVERB_MODE_AUTO};
   bool has_endgame_seed = false, no_vsync = false, no_bloom = false, continue_game = false;
   bool classic_cli = false;
+  int fps_cap_override = -1;
   launch_opts overrides = {.display = TOD_DISP_COUNT, .fullscreen = -1};
   bool has_difficulty_override = false;
   uint32_t tick_hz = TOD_TICK_HZ_PROVISIONAL;
@@ -2163,6 +2462,8 @@ int main(int argc, char **argv)
       overrides.scale = parse_clamped(argv[++i], 1, 8);
     } else if (strcmp(argv[i], "--no-vsync") == 0) {
       no_vsync = true;
+    } else if (strcmp(argv[i], "--fps-cap") == 0 && i + 1 < argc) {
+      fps_cap_override = parse_clamped(argv[++i], 0, 360);
     } else if (strcmp(argv[i], "--no-bloom") == 0) {
       no_bloom = true;
     } else if (strcmp(argv[i], "--mute") == 0) {
@@ -2209,6 +2510,7 @@ int main(int argc, char **argv)
             settings_path);
   /* The settings store stays live through the playable and smoke loops. */
   apply_settings(&settings, &opts, &tick_hz);
+  if (fps_cap_override >= 0) opts.fps_cap = fps_cap_override;
   if (no_bloom) opts.bloom = false;
   if (overrides.audio_mute) opts.audio_mute = true;
   opts.no_audio = overrides.no_audio;
@@ -2389,6 +2691,8 @@ import_done:
 
     if (tod_window_init(&win, opts.width, opts.height, opts.fullscreen) != 0)
       return 1;
+    tod_window_set_fullscreen_mode(&win, opts.fullscreen_exclusive);
+    if (opts.fullscreen) tod_window_set_fullscreen(&win, true);
     if (tod_presenter_init(&pres, &win, rdrv) != 0) {
       tod_window_shutdown(&win);
       return 1;

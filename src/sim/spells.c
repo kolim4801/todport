@@ -95,7 +95,23 @@ void tod_spells_init_defaults(tod_spell_catalog *cat)
          20, 5, 0, 0, 0, 0, 0, 450, 0, {6, 0, 5, 0, 0, 5, 6}, {3, 0, 13, 0, 0, 1, 1}},
         {TOD_SPELL_TERROR, TOD_ELEM_DARK, TOD_SPELL_KIND_DEBUFF,
          "Terror", "Terror", "", "Spells/Curse/Fire/ANIM_CurseFire/", "Spells/Curse/Fire/ANIM_CurseFire/",
-         10, 5, 0, 0, 0, 0, 64, 90, 0, {0, 0, 7, 0, 0, 0, 10}, {0, 0, 28, 0, 0, 0, 1}}
+         10, 5, 0, 0, 0, 0, 64, 90, 0, {0, 0, 7, 0, 0, 0, 10}, {0, 0, 28, 0, 0, 0, 1}},
+        {TOD_SPELL_FIRE_SPIRAL, TOD_ELEM_FIRE, TOD_SPELL_KIND_AOE,
+         "FireSpiral", "Fire Spiral", "", "", "", 20, 2, 8, 12, 3, 5, 100, 60, 0, {10, 0, 0, 0, 20, 0, 10}, {1, 0, 0, 0, 1, 0, 1}},
+        {TOD_SPELL_WATER_WAVE, TOD_ELEM_WATER, TOD_SPELL_KIND_AOE,
+         "WaterWave", "Water Wave", "", "", "", 20, 2, 8, 12, 3, 5, 100, 45, 32, {0, 10, 0, 0, 20, 0, 0}, {0, 1, 0, 0, 1, 0, 0}},
+        {TOD_SPELL_EARTH_SPEAR, TOD_ELEM_EARTH, TOD_SPELL_KIND_PROJ,
+         "EarthSpear", "Earth Spear", "", "", "", 15, 2, 8, 12, 3, 5, 0, 0, 32, {0, 0, 10, 0, 20, 0, 0}, {0, 0, 1, 0, 1, 0, 0}},
+        {TOD_SPELL_LIGHTNING_WAVE, TOD_ELEM_LIGHTNING, TOD_SPELL_KIND_AOE,
+         "LightningWave", "Lightning Wave", "", "", "", 20, 2, 8, 12, 3, 5, 100, 60, 0, {10, 0, 0, 10, 20, 0, 0}, {1, 0, 0, 1, 1, 0, 0}},
+        {TOD_SPELL_LEECH_HEALTH, TOD_ELEM_DARK, TOD_SPELL_KIND_PROJ,
+         "LeechHealth", "Leech Health", "", "", "", 15, 2, 8, 12, 3, 5, 0, 0, 0, {10, 0, 0, 0, 20, 0, 10}, {1, 0, 0, 0, 1, 0, 1}},
+        {TOD_SPELL_LEECH_KI, TOD_ELEM_DARK, TOD_SPELL_KIND_PROJ,
+         "LeechKi", "Leech Ki", "", "", "", 15, 2, 8, 12, 3, 5, 0, 0, 0, {10, 0, 0, 0, 20, 0, 10}, {1, 0, 0, 0, 1, 0, 1}},
+        {TOD_SPELL_DOUBLE_SPEED, TOD_ELEM_LIGHTNING, TOD_SPELL_KIND_BUFF,
+         "DoubleSpeedMelee", "Double Speed", "", "", "", 20, 2, 0, 0, 0, 0, 0, 300, 0, {10, 0, 0, 10, 20, 0, 0}, {1, 0, 0, 1, 1, 0, 0}},
+        {TOD_SPELL_BOOST_ARMOR, TOD_ELEM_EARTH, TOD_SPELL_KIND_BUFF,
+         "BoostArmor", "Boost Armor", "", "", "", 20, 2, 5, 5, 2, 2, 0, 300, 0, {10, 0, 10, 0, 20, 0, 0}, {1, 0, 1, 0, 1, 0, 0}}
     }};
     *cat = defaults;
 }
@@ -318,6 +334,7 @@ void tod_spells_apply_hit(tod_game *g, size_t owner_hero, tod_game_actor *target
             if (burn_ticks) { a->status.burn_ticks = burn_ticks; a->status.burn_dmg = raw_dmg / 4 > 0 ? raw_dmg / 4 : 1; a->status.burn_owner = (uint8_t)owner_hero; }
             if (freeze_ticks) a->status.freeze_ticks = freeze_ticks;
             if (shock_ticks) a->status.shock_ticks = shock_ticks;
+            if (elem == TOD_ELEM_DARK) { a->status.poison_ticks = 60; a->status.poison_dmg = raw_dmg / 4 > 0 ? raw_dmg / 4 : 1; a->status.poison_owner = (uint8_t)owner_hero; }
             if (knockback_px > 0) tod_game_knockback_actor(g, a, g->party[owner_hero].x, g->party[owner_hero].y, knockback_px);
         }
         if (!chains_left--) break;
@@ -336,7 +353,7 @@ bool tod_spells_cast(tod_game *g, size_t hero_idx, tod_spell_id id, int32_t targ
     if (h->ki < cost) return false;
     int64_t tx = (int64_t)target_x * SPELL_FP, ty = (int64_t)target_y * SPELL_FP;
     size_t chain_target = TOD_GAME_MAX_ACTORS;
-    if (id == TOD_SPELL_FIRE_WALL || id == TOD_SPELL_EARTH_WALL || id == TOD_SPELL_WATER_FREEZE) {
+    if (d->kind == TOD_SPELL_KIND_AOE && id != TOD_SPELL_FIRE_RING) {
         if (tod_game_dist_px(h->x, h->y, tx, ty) > SPELL_CAST_RANGE ||
             !tod_game_segment_open(g, h->x, h->y, tx, ty)) return false;
     }
@@ -377,7 +394,8 @@ bool tod_spells_cast(tod_game *g, size_t hero_idx, tod_spell_id id, int32_t targ
             if (!tod_game_segment_open(g, x, y, a->x, a->y)) continue;
             if (d->kind == TOD_SPELL_KIND_DEBUFF) a->status.terror_ticks = d->duration_ticks;
             else tod_spells_apply_hit(g, hero_idx, a, d->element, dmg, d->element == TOD_ELEM_FIRE ? d->duration_ticks : 0,
-                                      id == TOD_SPELL_WATER_FREEZE ? d->duration_ticks : 0, 0, d->knockback_px, 0);
+                                      (id == TOD_SPELL_WATER_FREEZE || id == TOD_SPELL_WATER_WAVE) ? d->duration_ticks : 0,
+                                      id == TOD_SPELL_LIGHTNING_WAVE ? d->duration_ticks : 0, d->knockback_px, 0);
         }
     } else if (d->kind == TOD_SPELL_KIND_CHAIN) {
         unsigned chains = 2u + lvl;
@@ -393,7 +411,9 @@ bool tod_spells_cast(tod_game *g, size_t hero_idx, tod_spell_id id, int32_t targ
             v->status.burn_ticks = v->status.freeze_ticks = v->status.shock_ticks = 0;
         }
     } else if (d->kind == TOD_SPELL_KIND_BUFF) {
-        if (id == TOD_SPELL_REFLECTION) {
+        if (id == TOD_SPELL_DOUBLE_SPEED) {
+            h->status.haste_ticks = d->duration_ticks;
+        } else if (id == TOD_SPELL_REFLECTION) {
             unsigned pct = 25u + (unsigned)lvl * 5u;
             h->status.reflect_ticks = d->duration_ticks; h->status.reflect_pct = (uint8_t)(pct > 60 ? 60 : pct);
         } else { h->status.shield_ticks = d->duration_ticks; h->status.shield_power = dmg; }
@@ -403,6 +423,7 @@ bool tod_spells_cast(tod_game *g, size_t hero_idx, tod_spell_id id, int32_t targ
 
 static void spell_tick_status(tod_status_effects *s)
 {
+    if (s->poison_ticks && --s->poison_ticks == 0) s->poison_dmg = 0;
     if (s->burn_ticks) --s->burn_ticks;
     if (s->freeze_ticks) --s->freeze_ticks;
     if (s->shock_ticks) --s->shock_ticks;
@@ -417,13 +438,18 @@ void tod_spells_tick_statuses(tod_game *g)
     if (!g) return;
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
         if (g->party[i].spell_cd) --g->party[i].spell_cd;
-        spell_tick_status(&g->party[i].status);
+        tod_game_hero *h = &g->party[i];
+        if (h->alive && h->status.poison_ticks && h->status.poison_ticks % 30 == 0)
+            tod_game_damage_hero_elem(g, h, h->status.poison_dmg, TOD_ELEM_WATER);
+        spell_tick_status(&h->status);
     }
     for (size_t i = 0; i < g->actor_count && i < TOD_GAME_MAX_ACTORS; ++i) {
         tod_game_actor *a = &g->actors[i];
         if (a->spell_cd) --a->spell_cd;
         if (a->active && a->alive && a->status.burn_ticks && a->status.burn_ticks % 15 == 0 && a->status.burn_owner < TOD_GAME_PARTY)
             tod_game_damage_actor_elem(g, a->status.burn_owner, i, a->status.burn_dmg, TOD_ELEM_FIRE);
+        if (a->active && a->alive && a->status.poison_ticks && a->status.poison_ticks % 30 == 0 && a->status.poison_owner < TOD_GAME_PARTY)
+            tod_game_damage_actor_elem(g, a->status.poison_owner, i, a->status.poison_dmg, TOD_ELEM_WATER);
         spell_tick_status(&a->status);
     }
 }

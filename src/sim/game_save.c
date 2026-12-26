@@ -2,6 +2,7 @@
 #include "core/sha256.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 void tod_game_push_msg(tod_game *g, const char *msg)
@@ -75,6 +76,8 @@ typedef struct {
 
 typedef struct {
     path_node nodes[PATH_NODES];
+    uint32_t stamps[PATH_NODES];
+    uint32_t generation;
     union {
         uint16_t heap[PATH_NODES];
         uint16_t route[PATH_NODES];
@@ -243,10 +246,16 @@ int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
     if (start == end)
         return -1;
 
-    path_scratch *scratch = calloc(1, sizeof *scratch);
-    if (!scratch)
-        return -1;
+    static _Thread_local path_scratch storage;
+    path_scratch *scratch = &storage;
+    if (++scratch->generation == 0) {
+        memset(scratch->stamps, 0, sizeof scratch->stamps);
+        scratch->generation = 1;
+    }
+    scratch->heap_sz = 0;
     path_node *nodes = scratch->nodes;
+    nodes[start] = (path_node){0};
+    scratch->stamps[start] = scratch->generation;
     nodes[start].cost = 1;
     path_heap_raise(scratch, (uint16_t)start, end);
     for (int expanded = 0; expanded < PATH_EXPANSIONS && scratch->heap_sz; ++expanded) {
@@ -283,7 +292,6 @@ int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
             if (turns <= max_pts)
                 out_pts[used++] = goal;
             *out_len = used;
-            free(scratch);
             return 0;
         }
 
@@ -295,6 +303,10 @@ int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
                 if (x < 0 || x >= PATH_SIDE || y < 0 || y >= PATH_SIDE)
                     continue;
                 int next = y * PATH_SIDE + x;
+                if (scratch->stamps[next] != scratch->generation) {
+                    nodes[next] = (path_node){0};
+                    scratch->stamps[next] = scratch->generation;
+                }
                 int cost = nodes[current].cost + (x != cx && y != cy ? 14 : 10);
                 /* A seen node outside the heap has already been expanded. */
                 if (nodes[next].cost &&
@@ -311,7 +323,6 @@ int tod_game_find_path(const tod_game *g, int32_t sx, int32_t sy,
             }
         }
     }
-    free(scratch);
     return -1;
 }
 
@@ -337,7 +348,9 @@ enum {
     SAVE_VERSION_10 = 10,
     SAVE_VERSION_11 = 11,
     SAVE_VERSION_12 = 12,
-    SAVE_VERSION_CURRENT = SAVE_VERSION_12
+    SAVE_VERSION_13 = 13,
+    SAVE_VERSION_14 = 14,
+    SAVE_VERSION_CURRENT = SAVE_VERSION_14
 };
 
 typedef struct {
@@ -465,6 +478,12 @@ static bool save_status(save_cursor *c, const tod_status_effects *src, tod_statu
     SAVE_U16(reflect_ticks); SAVE_U8(reflect_pct); SAVE_U16(haste_ticks);
     for (size_t i = 0; i < TOD_ELEM_COUNT; ++i) SAVE_I8(resist[i]);
     SAVE_U8(burn_owner);
+    if (c->hash && (src->poison_ticks || src->poison_dmg || src->poison_owner)) {
+        save_word(c, 4, UINT32_C(0x504f4953)); /* Poison state. */
+        SAVE_U16(poison_ticks); SAVE_I32(poison_dmg); SAVE_U8(poison_owner);
+    } else if (c->version >= SAVE_VERSION_13 && !c->hash) {
+        SAVE_U16(poison_ticks); SAVE_I32(poison_dmg); SAVE_U8(poison_owner);
+    }
     return !c->failed;
 }
 
@@ -549,7 +568,7 @@ static bool save_loot_array(save_cursor *c, const tod_game_loot *src_array,
         SAVE_BOOL(active);
         if (!SAVE_GET(active))
             continue;
-        SAVE_RANGE(kind, 4, extended ? TOD_LOOT_UBER_FRAGMENT : TOD_LOOT_ARMOR);
+        SAVE_RANGE(kind, 4, extended ? (c->version >= SAVE_VERSION_13 ? TOD_LOOT_RESTORATIVE : TOD_LOOT_UBER_FRAGMENT) : TOD_LOOT_ARMOR);
         SAVE_I32(x);
         SAVE_BOUNDS(x, -COORD_MAX, COORD_MAX);
         SAVE_I32(y);
@@ -716,6 +735,13 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
     SAVE_BOUNDS(health_potions, 0, 100000000);
     SAVE_I32(ki_potions);
     SAVE_BOUNDS(ki_potions, 0, 100000000);
+    if (c->hash && (src->antidote_potions || src->restorative_potions)) {
+        save_word(c, 4, UINT32_C(0x504f544e)); /* Potion inventory. */
+        SAVE_I32(antidote_potions); SAVE_I32(restorative_potions);
+    } else if (c->version >= SAVE_VERSION_13 && !c->hash) {
+        SAVE_I32(antidote_potions); SAVE_BOUNDS(antidote_potions, 0, 100000000);
+        SAVE_I32(restorative_potions); SAVE_BOUNDS(restorative_potions, 0, 100000000);
+    }
     SAVE_U32(kills);
     SAVE_U32(transitions);
     SAVE_I32(selected_actor);
@@ -785,8 +811,13 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_U16(party[i].attack_hit_frame);
         SAVE_BOOL(party[i].attack_did_hit);
         if (c->version >= SAVE_VERSION_8) {
-            for (size_t j = 0; j < TOD_SPELL_COUNT; ++j) SAVE_U8(party[i].spell_lvl[j]);
-            SAVE_RANGE(party[i].selected_spell, 1, TOD_SPELL_COUNT);
+            for (size_t j = 0; j < 16; ++j) SAVE_U8(party[i].spell_lvl[j]);
+            bool extra = false;
+            if (c->hash) for (size_t j = 16; j < TOD_SPELL_COUNT; ++j) extra |= src->party[i].spell_lvl[j] != 0;
+            if (extra) save_word(c, 4, UINT32_C(0x53504c58));
+            if (extra || (!c->hash && c->version >= SAVE_VERSION_14))
+                for (size_t j = 16; j < TOD_SPELL_COUNT; ++j) SAVE_U8(party[i].spell_lvl[j]);
+            SAVE_RANGE(party[i].selected_spell, 1, c->version >= SAVE_VERSION_14 ? TOD_SPELL_COUNT : 16);
             SAVE_U8(party[i].spell_points); SAVE_U16(party[i].spell_cd);
             if (!save_status(c, src ? &src->party[i].status : NULL, dst ? &dst->party[i].status : NULL)) return false;
         } else if (dst) {
@@ -885,8 +916,13 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_U16(reserves[i].attack_hit_frame);
         SAVE_BOOL(reserves[i].attack_did_hit);
         if (c->version >= SAVE_VERSION_8) {
-            for (size_t j = 0; j < TOD_SPELL_COUNT; ++j) SAVE_U8(reserves[i].spell_lvl[j]);
-            SAVE_RANGE(reserves[i].selected_spell, 1, TOD_SPELL_COUNT);
+            for (size_t j = 0; j < 16; ++j) SAVE_U8(reserves[i].spell_lvl[j]);
+            bool extra = false;
+            if (c->hash) for (size_t j = 16; j < TOD_SPELL_COUNT; ++j) extra |= src->reserves[i].spell_lvl[j] != 0;
+            if (extra) save_word(c, 4, UINT32_C(0x53504c58));
+            if (extra || (!c->hash && c->version >= SAVE_VERSION_14))
+                for (size_t j = 16; j < TOD_SPELL_COUNT; ++j) SAVE_U8(reserves[i].spell_lvl[j]);
+            SAVE_RANGE(reserves[i].selected_spell, 1, c->version >= SAVE_VERSION_14 ? TOD_SPELL_COUNT : 16);
             SAVE_U8(reserves[i].spell_points); SAVE_U16(reserves[i].spell_cd);
             if (!save_status(c, src ? &src->reserves[i].status : NULL, dst ? &dst->reserves[i].status : NULL)) return false;
         } else if (dst) {
@@ -934,7 +970,7 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_BOOL(inv[i].occupied);
         if (!SAVE_GET(inv[i].occupied))
             continue;
-        SAVE_RANGE(inv[i].kind, 4, extended ? TOD_LOOT_UBER_FRAGMENT : TOD_LOOT_ARMOR);
+        SAVE_RANGE(inv[i].kind, 4, extended ? (c->version >= SAVE_VERSION_13 ? TOD_LOOT_RESTORATIVE : TOD_LOOT_UBER_FRAGMENT) : TOD_LOOT_ARMOR);
         SAVE_STR(inv[i].name);
         SAVE_I32(inv[i].bonus_dmg);
         SAVE_BOUNDS(inv[i].bonus_dmg, -1000000, 1000000);
@@ -1281,6 +1317,19 @@ static tod_game *save_read(const uint8_t *buf, size_t len)
     return tmp;
 }
 
+int tod_game_save_peek_summary(const uint8_t *buf, size_t len, char *level_out, size_t level_cap,
+                               int *hero_level_out, uint64_t *gold_out)
+{
+    tod_game *tmp = save_read(buf, len);
+    if (!tmp) return -1;
+    if (level_out && level_cap) snprintf(level_out, level_cap, "%s", tmp->level_name);
+    if (hero_level_out) *hero_level_out = tmp->active_hero < TOD_GAME_PARTY ? tmp->party[tmp->active_hero].level : 1;
+    if (gold_out) *gold_out = tmp->gold;
+    free(tmp->visited);
+    free(tmp);
+    return 0;
+}
+
 int tod_game_save_peek_identity(const uint8_t *buf, size_t len, bool *out_endgame,
                                 uint64_t *out_profile_id, uint64_t *out_clan_id,
                                 uint64_t *out_clan_nonce)
@@ -1357,6 +1406,8 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     g->gold = tmp->gold;
     g->health_potions = tmp->health_potions;
     g->ki_potions = tmp->ki_potions;
+    g->antidote_potions = tmp->antidote_potions;
+    g->restorative_potions = tmp->restorative_potions;
     g->kills = tmp->kills;
     g->transitions = tmp->transitions;
     g->selected_actor = tmp->selected_actor;
