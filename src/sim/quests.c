@@ -79,15 +79,21 @@ static bool contains(const char *s, const char *needle)
     }
     return false;
 }
-static bool quest_matches_area(size_t i, const char *level)
-{
-    return contains(level, defs[i].target_area) || (i == 6 && contains(level, "Crypt"));
-}
 static bool ci_eq(const char *a, const char *b)
 {
     if (!a || !b) return false;
     while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { ++a; ++b; }
     return *a == '\0' && *b == '\0';
+}
+static bool quest_matches_area(size_t i, const char *level)
+{
+    if (i == 10)
+        return (contains(level, defs[10].target_area) && !contains(level, "Citadel")) ||
+               ci_eq(level, "DrkCitadel_05Lair") || ci_eq(level, "DrkCitadel_06Shrine");
+    if (i == 11)
+        return (contains(level, defs[11].target_area) && !contains(level, "Citadel")) ||
+               ci_eq(level, "DrkCitadel_06Shrine") || ci_eq(level, "Cave_DrkWarlord");
+    return contains(level, defs[i].target_area) || (i == 6 && contains(level, "Crypt"));
 }
 static bool tod_seq_load_vfs(const tod_vfs *vfs, const char *path, tod_seq_table *table)
 {
@@ -203,8 +209,8 @@ void tod_quests_on_kill_named(struct tod_game *g, const char *id, const char *na
 {
     if (!g || g->in_procedural_dungeon) return;
 #define MATCH(s) (ci_eq(id, (s)) || ci_eq(name, (s)))
-#define AREA(i) (!g->level_loaded || contains(g->level_name, defs[(i)].target_area))
-    if (AREA(11) && (MATCH("DarkWarlord") || MATCH("Dark Warlord") || MATCH("Zanshin"))) advance(g, 11, 1u, true);
+#define AREA(i) (!g->level_loaded || quest_matches_area((i), g->level_name))
+    if (AREA(11) && (MATCH("DarkWarlord") || MATCH("Dark Warlord") || MATCH("Zanshin") || MATCH("MSQ12_DarkWarlord"))) advance(g, 11, 1u, true);
     else if (AREA(0) && (MATCH("ShadowCommander") || MATCH("Shadow Commander"))) advance(g, 0, 1u, true);
     else if (AREA(0) && MATCH("Sorcerer")) advance(g, 0, 2u, true);
     else if (AREA(0) && ((id && strncmp(id, "SQ01_", 5) == 0 && contains(id, "Sorcerer")) ||
@@ -217,7 +223,7 @@ void tod_quests_on_kill_named(struct tod_game *g, const char *id, const char *na
     else if (AREA(4) && (MATCH("Grinder") || MATCH("Warden"))) advance(g, 4, 1u, true);
 #undef AREA
 #undef MATCH
-    if (g->quests.status[10] == TOD_QSTAT_ACTIVE && contains(g->level_name, defs[10].target_area) &&
+    if (g->quests.status[10] == TOD_QSTAT_ACTIVE && quest_matches_area(10, g->level_name) &&
         (contains(id, "Guard") || contains(name, "Guard") || contains(id, "Elite") || contains(name, "Elite")))
         advance(g, 10, 0, true);
     for (size_t i = 0; i < TOD_QUEST_COUNT; ++i) {
