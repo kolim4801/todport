@@ -57,7 +57,7 @@ static char *trim(char *s)
 }
 static bool valid_hero(const hero_record *h)
 {
-    return h->mask == 127 && h->v[0] >= 1 && h->v[0] <= 99 && h->v[1] >= 1 && h->v[1] <= 9999 &&
+    return h->mask == 127 && h->v[0] >= 1 && h->v[0] <= 99 && h->v[1] >= 0 && h->v[1] <= 9999 &&
         h->v[2] >= 0 && h->v[2] <= 9999 && h->v[3] >= 1 && h->v[3] <= 500 &&
         h->v[4] >= 1 && h->v[4] <= 500 && h->v[5] >= 1 && h->v[5] <= 500 && h->v[6] >= 0 && h->v[6] <= 500;
 }
@@ -102,7 +102,7 @@ static bool parse_text(const uint8_t *buf, size_t len, imported *d, tod_orig_sav
 {
     size_t lineno = 1;
     static const char *const keys[] = {"Level", "HP", "Ki", "STR", "DEX", "VIT", "CHA"};
-    static const uint32_t mins[] = {1,1,0,1,1,1,0}, maxs[] = {99,9999,9999,500,500,500,500};
+    static const uint32_t mins[] = {1,0,0,1,1,1,0}, maxs[] = {99,9999,9999,500,500,500,500};
     static const char *const wk[] = {"Kills", "Transitions", "HealthPotions", "KiPotions", "AntidotePotions", "RestorativePotions"};
     char *text = malloc(len + 1), *line; int section = -1; bool ok = false;
     if (!text) return error(r, TOD_ORIG_SAVE_ERR_IO, 0, "Out of memory.");
@@ -586,7 +586,7 @@ bool tod_orig_save_import_buf(const uint8_t *buf, size_t len, tod_game *dst,
         if (h->dex_max < h->dex) h->dex_max = h->dex;
         if (h->vit_max < h->vit) h->vit_max = h->vit;
         if (h->cha_max < h->charisma) h->cha_max = h->charisma;
-        h->alive = true;
+        h->alive = h->hp > 0;
         tod_game_recompute_hero_gear(dst, indices[i]);
         ++result.heroes_imported;
     }

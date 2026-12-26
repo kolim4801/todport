@@ -217,7 +217,7 @@ int main(void)
 {
     static const char text[] = "[Clan]\nClanName=Moon\nLevel=Citadel1_Shrine\nGold=1234\n"
         "[Hero.Leader]\nLevel=12\nHP=321\nKi=50\nSTR=100\nDEX=80\nVIT=90\nCHA=60\n"
-        "[Hero.Ninja]\nLevel=7\nHP=222\nKi=40\nSTR=30\nDEX=40\nVIT=50\nCHA=25\n";
+        "[Hero.Ninja]\nLevel=7\nHP=0\nKi=40\nSTR=30\nDEX=40\nVIT=50\nCHA=25\n";
     static const uint32_t leader[] = {10, 300, 50, 90, 80, 70, 60};
     static const uint32_t wizard[] = {8, 200, 80, 30, 40, 50, 60};
     int result = 0;
@@ -230,11 +230,13 @@ int main(void)
     tod_game_init_synthetic(loaded, 2, 640, 480);
     CHECK(tod_orig_save_import_buf((const uint8_t *)text, strlen(text), g, &report));
     CHECK(g->gold == 1234 && g->party[0].level == 12 && g->party[0].hp == 321);
+    CHECK(g->party[0].alive && g->reserves[2].hp == 0 && !g->reserves[2].alive);
     CHECK(g->party[0].str == 100 && g->reserves[2].level == 7 && g->reserves[2].dex == 40);
     CHECK(!strcmp(report.clan_name, "Moon") && !strcmp(g->clan_name, "Moon") && !strcmp(report.level_name, "Citadel1_Shrine"));
     CHECK(report.gold == 1234 && report.heroes_imported == 2 && report.unsupported_sections);
     CHECK(tod_game_save_encode(g, &native, &len) == 0);
     CHECK(tod_game_save_decode(loaded, native, len) == 0);
+    CHECK(loaded->party[0].alive && loaded->reserves[2].hp == 0 && !loaded->reserves[2].alive);
     CHECK(loaded->gold == 1234 && !strcmp(g->clan_name, "Moon") && !strcmp(loaded->clan_name, "Moon") && loaded->party[0].level == 12 && loaded->reserves[2].dex == 40);
     memcpy(before, g, sizeof *g);
     CHECK(!tod_orig_save_import_buf((const uint8_t *)"TODS0001", 8, g, &report));
