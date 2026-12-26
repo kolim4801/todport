@@ -1,6 +1,6 @@
 # todport
 
-todport v1.0.0 is now Stable after 60 engineering rounds: 20 original parity rounds, 20 smoothness rounds, and 20 zero-compromise performance rounds.
+todport v1.0.1 is a Stable maintenance and parity fix release building on v1.0.0's 60 audited rounds: 20 original parity rounds, 20 smoothness rounds, and 20 zero-compromise performance rounds.
 
 todport - open source (GPL-3.0-or-later) native Linux/Windows/macOS engine for Throne of Darkness (2001). It is a clean-room C11 and SDL2 reimplementation that runs against your own game files. See the [project website](https://goodoldgames.dev/en/page/throne-of-darkness).
 
@@ -85,11 +85,11 @@ Verified side-by-side against `Throne.exe` in its native environment:
 - **12 Open-World Strategic Quests**: non-sequential `SQ01`–`SQ12` lead through Dark Warlord Zanshin and NG+ unlock. The `.seq` dialogue parser supports voiced `Quests/Vocals` playback; `Q` opens the Quest Log.
 - **Equipment & Stats**: six paperdoll slots (Weapon, Head, Body, Arms, Legs, Amulet), durability wear and repair, and STR/DEX/level requirements. Allocate five points per level to STR, DEX, VIT, CHA, and KI with `[+]` or `1`–`5` in Stats, subject to XML class caps.
 - **Start Screen & Cinematics**: original `Interface/StartScreen` art and `Music/MenuLoop.mp3`; the built-in pure-C11 Bink 1 (`BIKb`–`BIKi`) video and RDFT/DCT audio decoder plays cinematics without external `ffmpeg`. It works natively on Linux x86_64/aarch64, Windows 64-bit, and macOS Apple Silicon and has been verified across all 19/19 retail `.bik` cinematics.
-- **Original Save Import**: `--import-orig-save PATH` reads text/INI and narrow heuristic binary hero records. Original binary quest and world sections remain unmapped.
+- **Original Save Import**: `--import-orig-save PATH` imports verified text/INI and binary hero, clan/gold, quest/campaign, and world/door records into native `.todsav` files, with line/offset validation and diagnostics. Any absent or unrecognized sections are reported as unmapped; errors never mutate game state.
 
 ## 1–4 Player Local Couch Co-op
 
-Launch with `--coop 1..4` for shared-screen local co-op. Color-coded ground rings identify each player, while a dynamic centroid camera with a screen-boundary guard keeps the party framed together.
+Launch with `--coop 1..4` for local-only shared-screen co-op for up to four players. Camera ownership can hand off and succeed to another player, while a screen-boundary guard keeps every hero inside the shared view.
 
 Gamepad and co-op control prompts can be set to `auto`, `on`, or `off` through the Options menu or `ui.prompts`. Press `F1` for help.
 
@@ -212,7 +212,7 @@ Press **`X`** (or **`Q`** when `--endgame` is enabled) to track every named drop
 - Khadas VIM1S live benchmark (Cortex-A35 × 4, Mali-G31 MP2 Panfrost, Wayland `1024×768`): CPU `world_view_render` `6.54 ms` (`152.9 FPS`); live GLES2 `68.7 FPS` (`sharp`/`linear`), `63.7 FPS` (`sharp2x`), and `59.3–59.6 FPS` (`sharp2x`/`crt` with GPU bloom).
 - `./tools/check-clean.sh` clean repository check passing.
 - Deterministic replay (`--replay 2000 --seed 1`: `0x370001a4599f5b06`), smoke-play (`--smoke-play 120`: `0x4df85a375254f728`, Aklimovich Easy `--smoke-play 600`: `0xaa4965e729834150`), Linux x86_64 `.run` install + smoke-play, Windows 64-bit NSIS + Wine smoke-play, and macOS Apple Silicon (`22/22` ctest + 1 skipped `check_clean`, staged replay `0x370001a4599f5b06`); Linux aarch64 cross-built and structurally verified.
-- Limits: the read-only heuristic `.sav` importer leaves original binary quest and world sections unmapped. Co-op is offline and local only, without Battle.net or LAN networking. Throne Patch 1.3.2 beta is archived under `mods/extras/` and unused by the engine.
+- Limits: co-op is local-only, shared-screen, and limited to 1–4 players, with camera-owner handoff/succession and a screen-boundary guard. Online/LAN networking, more than four players, and original competitive multi-clan / Dark Warlord succession remain out of scope under D-004 / OPEN-013. Proprietary binary save sections outside recognized records remain reported as unmapped. Throne Patch 1.3.2 beta is archived under `mods/extras/` and unused by the engine.
 
 ## Legal Notice
 
