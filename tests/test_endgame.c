@@ -352,6 +352,43 @@ cleanup:
     return result;
 }
 
+static int test_coop_camera_succession(void)
+{
+    tod_game *g=calloc(1,sizeof *g), *loaded=calloc(1,sizeof *loaded);
+    tod_game_cmd cmd=idle; uint8_t *buf=NULL; size_t len=0; int result=0;
+    CHECK(g && loaded);
+    tod_game_init_synthetic(g,909,WIDTH,HEIGHT); tod_game_init_synthetic(loaded,910,WIDTH,HEIGHT);
+    tod_game_set_coop_players(g,4); CHECK(g->coop_players==4);
+    tod_game_set_coop_players(g,8); CHECK(g->coop_players==4);
+    cmd.cam_request=1u<<2; cmd.cam_accept=1u; tod_game_tick(g,&cmd);
+    cmd=idle;
+    for(int i=0;i<5;++i){tod_game_tick(g,&cmd); CHECK(g->coop.cam_owner==2);}
+    CHECK(tod_game_save_encode(g,&buf,&len)==0 && tod_game_save_decode(loaded,buf,len)==0);
+    CHECK(loaded->coop.cam_owner==2);
+    for(int i=0;i<3;++i){tod_game_tick(loaded,&cmd); CHECK(loaded->coop.cam_owner==2);}
+    g->party[2].alive=false; g->party[2].hp=0; g->party[0].alive=false; g->party[0].hp=0;
+    tod_game_tick(g,&cmd); CHECK(g->coop.cam_owner==1);
+    g->antidote_potions=1; g->restorative_potions=1;
+    g->party[1].status.poison_ticks=5; g->party[1].hp=g->party[1].max_hp-20;
+    cmd.use_antidote=true; cmd.use_restorative=true; tod_game_tick(g,&cmd);
+    CHECK(g->party[1].status.poison_ticks==0 && g->party[1].hp==g->party[1].max_hp);
+    CHECK(g->antidote_potions==0 && g->restorative_potions==0);
+    g->party[1].spell_lvl[TOD_SPELL_HEAL]=1; g->party[1].selected_spell=TOD_SPELL_HEAL;
+    g->party[1].spell_cd=0; g->party[1].ki=g->party[1].max_ki; g->party[1].hp-=20;
+    cmd=idle; cmd.cast_spell=true; cmd.cast_spell_id=(uint8_t)(TOD_SPELL_HEAL+1); cmd.cast_target_x=(int32_t)(g->party[1].x/FP); cmd.cast_target_y=(int32_t)(g->party[1].y/FP);
+    tod_game_tick(g,&cmd); CHECK(g->party[1].hp>g->party[1].max_hp-20);
+    cmd=idle; g->actor_count=0; g->gold=100000;
+    g->party[0].x=1400*FP; g->party[0].y=1000*FP; g->coop.hero[0].x=g->party[0].x; g->coop.hero[0].y=g->party[0].y;
+    CHECK(tod_services_exec(g,TOD_SVC_REVIVE_HERO,0,0));
+    CHECK(g->party[0].alive);
+    tod_game_tick(g, &cmd);
+    int64_t l,t,r,b; tod_coop_safe_rect(&g->coop,0,&l,&t,&r,&b);
+    CHECK(g->party[0].x>=l && g->party[0].x<=r && g->party[0].y>=t && g->party[0].y<=b);
+    CHECK(!tod_game_world_blocked(g,(int32_t)(g->party[0].x/FP),(int32_t)(g->party[0].y/FP)));
+cleanup:
+    free(buf); if(g)tod_game_shutdown(g); if(loaded)tod_game_shutdown(loaded); free(g); free(loaded); return result;
+}
+
 static int test_coop_equip_target(void)
 {
     tod_game *g = calloc(1, sizeof *g);
@@ -1382,6 +1419,7 @@ int main(void)
     CHECK(test_vault_recovery(false) == 0);
     CHECK(test_save_profile_binding() == 0);
     CHECK(test_coop_living_owner() == 0);
+    CHECK(test_coop_camera_succession() == 0);
     CHECK(test_coop_equip_target() == 0);
     CHECK(test_change_level_rollback() == 0);
 

@@ -661,6 +661,9 @@ static bool human_seat(const tod_game *g, size_t i)
 
 static size_t living_actor_owner(const tod_game *g)
 {
+    if (g->coop_players > 1 && g->coop.cam_owner >= 0 &&
+        g->coop.cam_owner < TOD_GAME_PARTY && g->party[g->coop.cam_owner].alive)
+        return (size_t)g->coop.cam_owner;
     if (g->active_hero < TOD_GAME_PARTY && g->party[g->active_hero].alive)
         return g->active_hero;
     for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
@@ -676,7 +679,7 @@ static bool coop_position_open(const tod_game *g, size_t seat, int64_t x, int64_
     return x >= l && x <= r && y >= t && y <= b && open_pixel(g, px(x), px(y));
 }
 
-static void tick_coop(tod_game *g)
+static void tick_coop(tod_game *g, const tod_game_cmd *cmd)
 {
     tod_sim_hero previous[TOD_GAME_PARTY];
     memcpy(previous, g->coop.hero, sizeof previous);
@@ -689,15 +692,11 @@ static void tick_coop(tod_game *g)
         if (g->coop_players > 1)
             anchor->hw = anchor->hh = 12 * FP;
     }
-    int owner = -1;
-    for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
-        if (human_seat(g, i) && g->party[i].alive) {
-            owner = (int)i;
-            break;
-        }
-    }
-    g->coop.cam_owner = owner;
-    const tod_sim_input input = {0};
+    if (g->coop.cam_owner < -1 || g->coop.cam_owner >= TOD_SIM_SEATS)
+        g->coop.cam_owner = -1;
+    tod_sim_input input = {0};
+    input.cam_request = cmd ? cmd->cam_request : 0u;
+    input.cam_accept = cmd ? cmd->cam_accept : 0u;
     tod_coop_tick(&g->coop, &input);
     if (g->coop_players <= 1)
         return;
@@ -752,7 +751,7 @@ static void init_coop(tod_game *g)
         if (map.h <= view.h)
             g->coop.cam_y = map.y;
     }
-    tick_coop(g);
+    tick_coop(g, NULL);
     update_camera(g, true);
 }
 
@@ -2417,6 +2416,12 @@ static void transfer_stash(tod_game *g, int from_stash, int to_stash)
     }
 }
 
+static bool needs_restorative(const tod_game_hero *h)
+{
+    return h->hp < h->max_hp || h->ki < h->max_ki ||
+           h->status.poison_ticks > 0 || h->status.burn_ticks > 0;
+}
+
 void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
 {
     const tod_game_cmd idle = {.select_hero = -1, .equip_inv_idx = -1, .teleport_gate_idx = -1};
@@ -2433,6 +2438,13 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
     tick_popups(g);
     if (g->hardcore_dead)
         return;
+    if (g->coop_players > 1) {
+        for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
+            g->coop.hero[i].flags = human_seat(g, i) && g->party[i].alive ? TOD_COOP_GUARDED : 0;
+        if (g->coop.cam_owner < -1 || g->coop.cam_owner >= TOD_SIM_SEATS)
+            g->coop.cam_owner = -1;
+        tod_coop_camera_command(&g->coop, cmd->cam_request, cmd->cam_accept);
+    }
     if (cmd->set_stance > 0 && cmd->set_stance <= TOD_STANCE_COUNT) {
         static const char *const names[] = {"Aggressive", "Neutral", "Defensive", "Hold"};
         g->ai.stance = (tod_ai_stance)(cmd->set_stance - 1);
@@ -2471,22 +2483,27 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         g->selected_actor = g->party[idx].target_actor;
     }
     tod_game_hero *h = &g->party[g->active_hero];
+    size_t actor_idx = (g->coop_players > 1 && !h->alive) ? living_actor_owner(g) : g->active_hero;
+    tod_game_hero *actor = &g->party[actor_idx];
+    if (g->coop_players > 1 && !h->alive)
+        g->selected_actor = actor->alive && actor->target_actor >= 0 &&
+                            (size_t)actor->target_actor < g->actor_count &&
+                            g->actors[actor->target_actor].alive ? actor->target_actor : -1;
     if (cmd->select_spell_id && cmd->select_spell_id <= TOD_SPELL_COUNT)
-        h->selected_spell = cmd->select_spell_id - 1;
+        actor->selected_spell = cmd->select_spell_id - 1;
     if (cmd->upgrade_spell_id && cmd->upgrade_spell_id <= TOD_SPELL_COUNT)
-        (void)tod_spells_upgrade(g, g->active_hero, (tod_spell_id)(cmd->upgrade_spell_id - 1));
+        (void)tod_spells_upgrade(g, actor_idx, (tod_spell_id)(cmd->upgrade_spell_id - 1));
     if (cmd->cast_spell) {
-        uint8_t id = cmd->cast_spell_id && cmd->cast_spell_id <= TOD_SPELL_COUNT ? cmd->cast_spell_id - 1 : h->selected_spell;
-        if (id < TOD_SPELL_COUNT) (void)tod_spells_cast(g, g->active_hero, (tod_spell_id)id, cmd->cast_target_x, cmd->cast_target_y);
+        uint8_t id = cmd->cast_spell_id && cmd->cast_spell_id <= TOD_SPELL_COUNT ? cmd->cast_spell_id - 1 : actor->selected_spell;
+        if (id < TOD_SPELL_COUNT) (void)tod_spells_cast(g, actor_idx, (tod_spell_id)id, cmd->cast_target_x, cmd->cast_target_y);
     }
     if (cmd->use_hp_potion && g->health_potions > 0) {
-        tod_game_hero *oh = &g->party[living_actor_owner(g)];
+        tod_game_hero *oh = g->coop_players > 1 ? actor : &g->party[living_actor_owner(g)];
         if (g->coop_players > 1 && (!oh->alive || oh->hp >= oh->max_hp)) {
             for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
-                if (g->party[i].alive && g->party[i].hp < g->party[i].max_hp) {
-                    oh = &g->party[i];
-                    break;
-                }
+                if (!g->party[i].alive || g->party[i].hp >= g->party[i].max_hp) continue;
+                oh = &g->party[i];
+                break;
             }
         }
         if (oh->alive && oh->hp < oh->max_hp) {
@@ -2496,13 +2513,12 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
         }
     }
     if (cmd->use_ki_potion && g->ki_potions > 0) {
-        tod_game_hero *oh = &g->party[living_actor_owner(g)];
+        tod_game_hero *oh = g->coop_players > 1 ? actor : &g->party[living_actor_owner(g)];
         if (g->coop_players > 1 && (!oh->alive || oh->ki >= oh->max_ki)) {
             for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
-                if (g->party[i].alive && g->party[i].ki < g->party[i].max_ki) {
-                    oh = &g->party[i];
-                    break;
-                }
+                if (!g->party[i].alive || g->party[i].ki >= g->party[i].max_ki) continue;
+                oh = &g->party[i];
+                break;
             }
         }
         if (oh->alive && oh->ki < oh->max_ki) {
@@ -2511,19 +2527,39 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
             push_hero_audio(g, TOD_AUD_EV_POTION, oh);
         }
     }
-    if (cmd->use_antidote && g->antidote_potions > 0 && h->alive) {
-        --g->antidote_potions;
-        h->status.poison_ticks = 0; h->status.poison_dmg = 0;
-        push_hero_audio(g, TOD_AUD_EV_POTION, h);
-        tod_game_push_msg(g, "Antidote used");
+    if (cmd->use_antidote && g->antidote_potions > 0) {
+        tod_game_hero *oh = actor;
+        if (g->coop_players > 1 && (!oh->alive || !oh->status.poison_ticks)) {
+            for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
+                if (!g->party[i].alive || !g->party[i].status.poison_ticks) continue;
+                oh = &g->party[i];
+                break;
+            }
+        }
+        if (oh->alive && (g->coop_players <= 1 || oh->status.poison_ticks)) {
+            --g->antidote_potions;
+            oh->status.poison_ticks = 0; oh->status.poison_dmg = 0;
+            push_hero_audio(g, TOD_AUD_EV_POTION, oh);
+            tod_game_push_msg(g, "Antidote used");
+        }
     }
-    if (cmd->use_restorative && g->restorative_potions > 0 && h->alive) {
-        --g->restorative_potions;
-        h->hp = h->max_hp; h->ki = h->max_ki;
-        h->status.poison_ticks = 0; h->status.poison_dmg = 0;
-        h->status.burn_ticks = 0; h->status.burn_dmg = 0;
-        push_hero_audio(g, TOD_AUD_EV_POTION, h);
-        tod_game_push_msg(g, "Restorative used");
+    if (cmd->use_restorative && g->restorative_potions > 0) {
+        tod_game_hero *oh = actor;
+        if (g->coop_players > 1 && (!oh->alive || !needs_restorative(oh))) {
+            for (size_t i = 0; i < TOD_GAME_PARTY; ++i) {
+                if (!g->party[i].alive || !needs_restorative(&g->party[i])) continue;
+                oh = &g->party[i];
+                break;
+            }
+        }
+        if (oh->alive && (g->coop_players <= 1 || needs_restorative(oh))) {
+            --g->restorative_potions;
+            oh->hp = oh->max_hp; oh->ki = oh->max_ki;
+            oh->status.poison_ticks = 0; oh->status.poison_dmg = 0;
+            oh->status.burn_ticks = 0; oh->status.burn_dmg = 0;
+            push_hero_audio(g, TOD_AUD_EV_POTION, oh);
+            tod_game_push_msg(g, "Restorative used");
+        }
     }
     equip_item(g, cmd->equip_inv_idx, cmd->equip_target);
     idx = cmd->teleport_gate_idx;
@@ -2611,16 +2647,17 @@ void tod_game_tick(tod_game *g, const tod_game_cmd *cmd)
     }
     tick_projectiles(g);
     tod_spells_tick_statuses(g);
-    if (cmd->auto_loot_mode == TOD_AUTOLOOT_CONSUMABLES) {
+    if (cmd->auto_loot_mode == TOD_AUTOLOOT_CONSUMABLES ||
+        cmd->auto_loot_mode == TOD_AUTOLOOT_LEGACY) {
+        bool consumables_only = cmd->auto_loot_mode == TOD_AUTOLOOT_CONSUMABLES;
         for (size_t i = 0; i < TOD_GAME_PARTY; ++i)
             if (human_seat(g, i) && g->party[i].alive)
-                pickup_loot(g, &g->party[i], true);
-    } else if (cmd->auto_loot_mode == TOD_AUTOLOOT_LEGACY && h->alive) {
-        pickup_loot(g, h, false);
+                pickup_loot(g, &g->party[i], consumables_only);
     }
-    g->selected_actor = h->target_actor >= 0 && (size_t)h->target_actor < g->actor_count &&
-                        g->actors[h->target_actor].alive ? h->target_actor : -1;
-    tick_coop(g);
+    tick_coop(g, NULL);
+    const tod_game_hero *sel = (g->coop_players > 1 && !h->alive) ? &g->party[living_actor_owner(g)] : h;
+    g->selected_actor = sel->alive && sel->target_actor >= 0 && (size_t)sel->target_actor < g->actor_count &&
+                        g->actors[sel->target_actor].alive ? sel->target_actor : -1;
     update_camera(g, false);
 }
 

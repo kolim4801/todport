@@ -350,7 +350,8 @@ enum {
     SAVE_VERSION_12 = 12,
     SAVE_VERSION_13 = 13,
     SAVE_VERSION_14 = 14,
-    SAVE_VERSION_CURRENT = SAVE_VERSION_14
+    SAVE_VERSION_15 = 15,
+    SAVE_VERSION_CURRENT = SAVE_VERSION_15
 };
 
 typedef struct {
@@ -1184,6 +1185,14 @@ static bool save_payload(save_cursor *c, const tod_game *src, tod_game *dst)
         SAVE_BOOL(quests.ng_plus_unlocked);
         SAVE_U32(quests.ng_plus_cycle);
     }
+    if (c->hash) {
+        if (src->clan_name[0] != '\0') {
+            save_word(c, 4, UINT32_C(0x434c414e));
+            SAVE_STR(clan_name);
+        }
+    } else if (c->version >= SAVE_VERSION_15) {
+        SAVE_STR(clan_name);
+    }
     return !c->failed;
 }
 
@@ -1251,14 +1260,25 @@ static void save_free_geometry(tod_game *g)
     tod_world_walk_free(&g->walk);
 }
 
-/* The level loader borrows VFS/INI and owns its level geometry. Give it
- * independent geometry so even partial failure leaves the live game intact. */
-static int save_reload_level(tod_game *g, const char *name)
+static void save_free_staged(tod_game *s)
 {
+    if (!s)
+        return;
+    save_free_geometry(s);
+    free(s->visited);
+    free(s);
+}
+
+static int save_reload_level(tod_game *g, const char *name, tod_game **out_reloaded)
+{
+    if (out_reloaded)
+        *out_reloaded = NULL;
     tod_game *staged = malloc(sizeof *staged);
     if (!staged)
         return -1;
+    /* Preserve party, co-op and endgame state while borrowing VFS/INI. */
     *staged = *g;
+    /* Own visited/geometry separately from g before tod_game_change_level. */
     staged->visited = NULL;
     staged->visited_count = 0;
     staged->lex = (tod_world_lex){0};
@@ -1269,25 +1289,18 @@ static int save_reload_level(tod_game *g, const char *name)
     staged->gate_count = 0;
 
     int result = tod_game_change_level(staged, name, NULL);
-    if (result == 0) {
-        save_free_geometry(g);
-        g->lex = staged->lex;
-        g->stripped = staged->stripped;
-        g->walk = staged->walk;
-        g->level_loaded = staged->level_loaded;
-        g->has_walk = staged->has_walk;
-        memcpy(g->gates, staged->gates, sizeof g->gates);
-        g->gate_count = staged->gate_count;
-    } else {
-        save_free_geometry(staged);
+    if (result == 0 && out_reloaded) {
+        *out_reloaded = staged;
+        return 0;
     }
-    free(staged->visited);
-    free(staged);
+    save_free_staged(staged);
     return result;
 }
 
-static tod_game *save_read(const uint8_t *buf, size_t len)
+static tod_game *save_read(const uint8_t *buf, size_t len, uint32_t *out_version)
 {
+    if (out_version)
+        *out_version = 0;
     if (!buf || len < SAVE_HEADER_SIZE || len > TOD_GAME_SAVE_MAX_BYTES ||
         memcmp(buf, "TODSAV01", 8) != 0)
         return NULL;
@@ -1314,13 +1327,15 @@ static tod_game *save_read(const uint8_t *buf, size_t len)
         free(tmp);
         return NULL;
     }
+    if (out_version)
+        *out_version = (uint32_t)version;
     return tmp;
 }
 
 int tod_game_save_peek_summary(const uint8_t *buf, size_t len, char *level_out, size_t level_cap,
                                int *hero_level_out, uint64_t *gold_out)
 {
-    tod_game *tmp = save_read(buf, len);
+    tod_game *tmp = save_read(buf, len, NULL);
     if (!tmp) return -1;
     if (level_out && level_cap) snprintf(level_out, level_cap, "%s", tmp->level_name);
     if (hero_level_out) *hero_level_out = tmp->active_hero < TOD_GAME_PARTY ? tmp->party[tmp->active_hero].level : 1;
@@ -1334,7 +1349,7 @@ int tod_game_save_peek_identity(const uint8_t *buf, size_t len, bool *out_endgam
                                 uint64_t *out_profile_id, uint64_t *out_clan_id,
                                 uint64_t *out_clan_nonce)
 {
-    tod_game *tmp = save_read(buf, len);
+    tod_game *tmp = save_read(buf, len, NULL);
     if (!tmp)
         return -1;
 
@@ -1356,9 +1371,12 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     if (!g || (g->hardcore_enabled && (g->hardcore_dead || !g->profile)))
         return -1;
 
-    tod_game *tmp = save_read(buf, len);
+    uint32_t version = 0;
+    tod_game *tmp = save_read(buf, len, &version);
     if (!tmp)
         return -1;
+
+    tod_game *reloaded = NULL;
 
     if ((tmp->coop_players > 1 && tmp->active_hero != 0) ||
         (tmp->endgame_enabled && !g->profile && tmp->profile_id != 0) ||
@@ -1373,7 +1391,7 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
           (g->profile && tod_endgame_profile_is_fallen(g->profile, tmp->clan_id)))) ||
         (g->has_vfs && g->has_ini && tmp->level_name[0] &&
          strncmp(g->level_name, tmp->level_name, sizeof g->level_name) != 0 &&
-         save_reload_level(g, tmp->level_name) != 0)) {
+         save_reload_level(g, tmp->level_name, &reloaded) != 0)) {
         free(tmp->visited);
         free(tmp);
         return -1;
@@ -1383,9 +1401,25 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     if (tmp->endgame_enabled && g->profile &&
         tod_endgame_profile_reconcile_load(g->profile, tmp->profile_id, tmp->clan_id,
                                           tmp->clan_nonce, tmp->vault_seq, &prof_changed) != 0) {
+        save_free_staged(reloaded);
         free(tmp->visited);
         free(tmp);
         return -1;
+    }
+
+    if (reloaded) {
+        save_free_geometry(g);
+        g->lex = reloaded->lex;
+        g->stripped = reloaded->stripped;
+        g->walk = reloaded->walk;
+        g->level_loaded = reloaded->level_loaded;
+        g->has_walk = reloaded->has_walk;
+        memcpy(g->gates, reloaded->gates, sizeof g->gates);
+        g->gate_count = reloaded->gate_count;
+        reloaded->lex = (tod_world_lex){0};
+        reloaded->stripped = (tod_world_stripped){0};
+        reloaded->walk = (tod_world_walk){0};
+        save_free_staged(reloaded);
     }
 
     tod_spells_init_defaults(&g->spells);
@@ -1400,6 +1434,7 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     g->canvas_h = tmp->canvas_h;
     memcpy(g->level_name, tmp->level_name, sizeof g->level_name);
     memcpy(g->display_name, tmp->display_name, sizeof g->display_name);
+    memcpy(g->clan_name, tmp->clan_name, sizeof g->clan_name);
     g->cam_x = tmp->cam_x;
     g->cam_y = tmp->cam_y;
     g->active_hero = tmp->active_hero;
@@ -1412,7 +1447,7 @@ int tod_game_save_decode(tod_game *g, const uint8_t *buf, size_t len)
     g->transitions = tmp->transitions;
     g->selected_actor = tmp->selected_actor;
     memcpy(g->party, tmp->party, sizeof g->party);
-    if (buf[8] < SAVE_VERSION_9 && g->has_vfs)
+    if (version < SAVE_VERSION_9 && g->has_vfs)
         tod_services_init_reserves(g);
     else
         memcpy(g->reserves, tmp->reserves, sizeof g->reserves);

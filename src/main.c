@@ -2091,8 +2091,17 @@ static int run_playable(const char *gamedir, launch_opts *opts,
           cmd.move_dx = (int8_t)(!!input.key_held[TOD_KEY_D] - !!input.key_held[TOD_KEY_A]);
           cmd.move_dy = (int8_t)(!!input.key_held[TOD_KEY_S] - !!input.key_held[TOD_KEY_W]);
           cmd.attack_pressed = (EDGE(SPACE) && !dismiss_space) || (clicks & 4u);
+          if (mouse->pressed & (ACTION(HERO_1) | ACTION(HERO_2) | ACTION(HERO_3) | ACTION(HERO_4))) {
+            if (g->coop.cam_owner == 0) cmd.cam_accept |= 1u;
+            else cmd.cam_request |= 1u;
+          }
           for (int seat = 1; seat < g->coop_players; ++seat) {
             const tod_cmd *pad = tod_input_cmd(&input, seat);
+            if (pad && (pad->pressed & (ACTION(HERO_1) | ACTION(HERO_2) |
+                                        ACTION(HERO_3) | ACTION(HERO_4)))) {
+              if (seat == g->coop.cam_owner) cmd.cam_accept |= 1u << seat;
+              else cmd.cam_request |= 1u << seat;
+            }
             float dx = pad ? pad->move_x : 0, dy = pad ? pad->move_y : 0;
             bool attack = pad && (pad->pressed & ACTION(GAME_PRIMARY));
             interact |= pad && (pad->pressed & ACTION(GAME_SECONDARY));
@@ -2565,6 +2574,8 @@ int main(int argc, char **argv)
       goto import_done;
     }
     tod_log(TOD_LOG_INFO, "%s", report.summary);
+    if (report.unsupported_sections != 0)
+      tod_log(TOD_LOG_WARN, "original save import unmapped sections mask=0x%x", report.unsupported_sections);
     if (tod_game_save_encode(game, &buf, &len) == 0 &&
         tod_platform_write_atomic(save_path ? save_path : "todport_imported.todsav", buf, len) == 0) result = 0;
 import_done:

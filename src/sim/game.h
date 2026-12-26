@@ -223,6 +223,7 @@ typedef struct tod_game_cmd {
     uint8_t set_stance, set_formation;
     uint8_t upgrade_spell_id, select_spell_id; /* 0 = none, 1..TOD_SPELL_COUNT = spell ID + 1 */
     uint8_t spend_stat, spend_stat_hero;
+    uint32_t cam_request, cam_accept;
 } tod_game_cmd;
 
 #define TOD_GAME_CMD_IDLE { \
@@ -260,6 +261,7 @@ typedef struct tod_game {
     bool level_loaded, has_walk;
     char level_name[64];
     char display_name[64];
+    char clan_name[32];
     int64_t cam_x, cam_y; /* world pixels */
     tod_coop_state coop;
     tod_game_hero party[TOD_GAME_PARTY];
