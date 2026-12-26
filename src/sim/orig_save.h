@@ -58,7 +58,9 @@ typedef struct {
  * NUL byte use the legacy heuristic level-and-hero scanner (Citadel1_Shrine,
  * Wilder, Cave, and ASCII/UTF-16LE hero records), reporting clan, gold, quest,
  * and world sections as unmapped. NUL-free buffers without "TODB0001" parse
- * as INI text ([Clan], [Hero.<Class>], [Quests], [World]). */
+ * as INI text ([Clan], [Hero.<Class>], [Quests], [World]).
+ * Unknown INI sections or TLV tags fail with TOD_ORIG_SAVE_ERR_SYNTAX;
+ * unsupported_sections reports absent optional sections. */
 bool tod_orig_save_import_buf(const uint8_t *buf, size_t len, tod_game *dst,
                               tod_orig_save_report *report);
 bool tod_orig_save_import_file(const char *path, tod_game *dst,
